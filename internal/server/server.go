@@ -1,0 +1,154 @@
+// Package server exposes the dockworker HTTP API.
+package server
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/cuipeiyu/dockworker/internal/config"
+	"github.com/cuipeiyu/dockworker/internal/deployer"
+	"github.com/cuipeiyu/dockworker/internal/store"
+)
+
+type Server struct {
+	cfg     *config.Config
+	st      *store.Store
+	dep     *deployer.Deployer
+	log     *slog.Logger
+	version string
+}
+
+func New(cfg *config.Config, st *store.Store, dep *deployer.Deployer, log *slog.Logger, version string) http.Handler {
+	s := &Server{cfg: cfg, st: st, dep: dep, log: log, version: version}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /internal/deploy", s.handleDeploy)
+	mux.HandleFunc("GET /internal/jobs/{id}", s.handleJob)
+	mux.HandleFunc("GET /internal/services", s.handleServices)
+	mux.HandleFunc("GET /internal/healthz", s.handleHealth)
+	mux.HandleFunc("GET /healthz", s.handleHealth)
+	return mux
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func (s *Server) authorized(r *http.Request) bool {
+	want := s.cfg.AuthToken
+	if want == "" {
+		return true
+	}
+	got := r.Header.Get("X-Dockworker-Token")
+	if got == "" {
+		if a := r.Header.Get("Authorization"); len(a) > 7 && strings.EqualFold(a[:7], "bearer ") {
+			got = strings.TrimSpace(a[7:])
+		}
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
+func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	raw, _ := io.ReadAll(r.Body)
+
+	var body struct {
+		Name  string `json:"name"`
+		Image string `json:"image"`
+	}
+	name := r.URL.Query().Get("name")
+	image := r.URL.Query().Get("image")
+	trimmed := strings.TrimSpace(string(raw))
+	isJSON := strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "json") || strings.HasPrefix(trimmed, "{")
+	if len(trimmed) > 0 && isJSON {
+		if err := json.Unmarshal(raw, &body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+			return
+		}
+		if body.Name != "" {
+			name = body.Name
+		}
+		if body.Image != "" {
+			image = body.Image
+		}
+	}
+	name = strings.TrimSpace(name)
+	image = strings.TrimSpace(image)
+	if name == "" || image == "" {
+		writeErr(w, http.StatusBadRequest, "name and image are required (JSON body or query string)")
+		return
+	}
+	if !deployer.ValidServiceName(name) {
+		writeErr(w, http.StatusBadRequest, "invalid service name: must match ^[a-z0-9][a-z0-9_-]{0,31}$")
+		return
+	}
+	if !deployer.ValidImageRef(image) {
+		writeErr(w, http.StatusBadRequest, "invalid image reference")
+		return
+	}
+	jobID, busy, err := s.dep.Deploy(name, image)
+	if err != nil {
+		s.log.Error("enqueue deploy", "service", name, "image", image, "err", err)
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if busy {
+		writeErr(w, http.StatusConflict, "a deployment is already in progress for service "+name)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"job_id":  jobID,
+		"service": name,
+		"image":   image,
+		"status":  "queued",
+	})
+}
+
+func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	id := r.PathValue("id")
+	d, err := s.st.GetDeployment(id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "job not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, d)
+}
+
+func (s *Server) handleServices(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	svcs, err := s.dep.ListServices(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"services": svcs})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": s.version})
+}

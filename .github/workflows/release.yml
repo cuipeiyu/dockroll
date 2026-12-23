@@ -1,0 +1,54 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test
+        run: go test ./...
+
+      # Pure Go project (no CGO): CGO_ENABLED=0 + netgo/osusergo produce fully static
+      # binaries with no glibc dependency, equivalent to a musl static build — no
+      # musl cross toolchain needed.
+      - name: Build release binaries
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          LDFLAGS="-s -w -X main.version=${VERSION}"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            out="dist/dockworker-${os}-${arch}"
+            echo "building ${out}"
+            CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" \
+              go build -trimpath -buildvcs=false -tags netgo,osusergo \
+                -ldflags "${LDFLAGS}" -o "${out}" .
+          done
+          cd dist
+          sha256sum dockworker-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/dockworker-*
+            dist/SHA256SUMS
+          generate_release_notes: true

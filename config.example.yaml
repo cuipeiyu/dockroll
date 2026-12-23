@@ -1,0 +1,61 @@
+# dockworker example config. Every key is optional; values below are the defaults.
+# Default config path: /etc/dockworker/config.yaml
+
+# Listen address (loopback only by default; proxy /internal/deploy to it via nginx)
+listen: 127.0.0.1:9000
+
+# SQLite database file
+db_path: /var/lib/dockworker/dockworker.db
+
+# API token. Empty means no auth; set it before exposing /internal/deploy publicly.
+# Clients send it via "Authorization: Bearer <token>" or the X-Dockworker-Token header.
+auth_token: ""
+
+# Docker daemon address
+docker_host: unix:///var/run/docker.sock
+
+# Host port pool (used by the host / host-network nginx scheme only)
+port_pool: "81-89"
+
+nginx:
+  # auto: auto-detect; or set explicitly to host or docker
+  mode: auto
+  # nginx container name when mode is docker (required if several nginx containers exist)
+  # container: nginx
+  # Pick one when the nginx container is attached to several networks
+  # network: mynet
+  # Upstream conf directory (must be included inside nginx's http{})
+  upstream_dir: /etc/nginx/upstreams
+  # Host mode only; tries "systemctl reload nginx" first, then falls back to "nginx -s reload"
+  # reload_command: "systemctl reload nginx"
+  # validate_command: "nginx -t"
+
+defaults:
+  health_path: /healthz
+  # Container listen port; 0 takes the image's single EXPOSE port, otherwise 80
+  container_port: 0
+  # Weighted canary window (seconds): old and new coexist, new:old = weight_new : weight_old
+  canary_seconds: 120
+  weight_new: 9
+  weight_old: 1
+  # Graceful stop timeout for "docker stop" (seconds)
+  stop_timeout: 15
+  # Health check timeout for the new container (seconds)
+  health_timeout: 60
+  # Passive health-check parameters written into the upstream
+  max_fails: 2
+  fail_timeout: 10
+  keepalive: 16
+
+# Per-service overrides (optional; a first deploy works with just name + image)
+services:
+  api:
+    container_port: 80
+    health_path: /healthz
+    env:
+      TZ: Asia/Shanghai
+    volumes:
+      - /srv/api/data:/data
+    # canary_seconds: 60
+    # weight_new: 19
+    # weight_old: 1
