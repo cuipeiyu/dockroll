@@ -21,7 +21,7 @@
 一次部署（`POST /internal/deploy`）：
 
 1. 拉取镜像并 inspect，与当前容器镜像 ID 相同则直接成功（幂等）
-2. 从端口池取空闲端口（仅 host 端口方案），创建并启动新容器
+2. 从端口池随机取空闲端口（仅 host 端口方案；默认 `30000-50000`），创建并启动新容器
 3. 轮询健康检查 `http://<新端点><health_path>` 直到 2xx
 4. 写 nginx upstream：新 `weight=9` + 旧 `weight=1` → `nginx -t` → 重载（校验失败自动回滚配置，不动旧容器）
 5. 观察期（`canary_seconds`）：周期性复查新容器存活与健康，异常则把 upstream 切回旧容器并销毁新容器
@@ -123,7 +123,7 @@ curl -s http://127.0.0.1:9000/internal/services
 | `db_path` | `/var/lib/dockworker/dockworker.db` | SQLite 文件 |
 | `auth_token` | 空 | API 令牌，空则不校验 |
 | `docker_host` | `unix:///var/run/docker.sock` | 也可用 `DOCKER_HOST` 环境变量 |
-| `port_pool` | `81-89` | 宿主机端口池，支持 `a-b` 与逗号列表 |
+| `port_pool` | `30000-50000` | 宿主机端口池（仅 host 端口方案）；每次部署随机取一个空闲端口，支持 `a-b` 区间与逗号列表 |
 | `nginx.mode` | `auto` | `auto` 自动探测；`host` / `docker` 显式指定 |
 | `nginx.container` | 空 | 多个 nginx 容器时指定名称 |
 | `nginx.network` | 空 | nginx 容器多个网络时指定 |
@@ -151,7 +151,7 @@ curl -s http://127.0.0.1:9000/internal/services
 
 | nginx 形态 | upstream 地址 | 新容器 |
 |---|---|---|
-| 宿主进程 / 容器 `network_mode: host` | `127.0.0.1:<pool port>` | 发布 `-p 127.0.0.1:<port>:<容器端口>` |
+| 宿主进程 / 容器 `network_mode: host` | `127.0.0.1:<port_pool 中的端口>` | 发布 `-p 127.0.0.1:<port>:<容器端口>` |
 | 容器 bridge/自定义网络 | `<containerIP>:<容器端口>` | 加入同一网络，不发布宿主机端口 |
 
 宿主模式下重载依次尝试 `systemctl reload nginx` → `nginx -s reload`，可用 `nginx.reload_command` / `nginx.validate_command` 覆盖。

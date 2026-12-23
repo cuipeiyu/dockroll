@@ -21,7 +21,7 @@ A zero-downtime deployment daemon for single-host Docker: pulls images, starts n
 A deployment (`POST /internal/deploy`):
 
 1. Pull the image and inspect it; if its image ID matches the running container, succeed immediately (idempotent)
-2. Pick a free port from the port pool (host-port scheme only), then create and start the new container
+2. Pick a free port from the port pool for the host-port scheme (default `30000-50000`, random pick), then create and start the new container
 3. Poll `http://<new endpoint><health_path>` until it returns 2xx
 4. Write the nginx upstream: new `weight=9` + old `weight=1` → `nginx -t` → reload (on validation failure the file is restored and the old container is untouched)
 5. Canary window (`canary_seconds`): periodically re-check that the new container is running and healthy; otherwise switch the upstream back to the old container and discard the new one
@@ -123,7 +123,7 @@ The config file is optional: defaults to `/etc/dockworker/config.yaml` and built
 | `db_path` | `/var/lib/dockworker/dockworker.db` | SQLite file |
 | `auth_token` | empty | API token; empty disables auth |
 | `docker_host` | `unix:///var/run/docker.sock` | `DOCKER_HOST` env var works too |
-| `port_pool` | `81-89` | Host port pool; supports `a-b` ranges and comma lists |
+| `port_pool` | `30000-50000` | Host port pool for the host-port scheme; one free port is picked randomly per deploy. Supports `a-b` ranges and comma lists |
 | `nginx.mode` | `auto` | `auto` detect; or force `host` / `docker` |
 | `nginx.container` | empty | nginx container name when several exist |
 | `nginx.network` | empty | Network name when the nginx container has several |
@@ -151,7 +151,7 @@ The address scheme follows from the detected mode:
 
 | nginx deployment | Upstream address | New container |
 |---|---|---|
-| Host process / container with `network_mode: host` | `127.0.0.1:<pool port>` | Published with `-p 127.0.0.1:<port>:<container port>` |
+| Host process / container with `network_mode: host` | `127.0.0.1:<port from port_pool>` | Published with `-p 127.0.0.1:<port>:<container port>` |
 | Container on bridge / custom network | `<containerIP>:<container port>` | Joined to the same network, no host port published |
 
 In host mode reload tries `systemctl reload nginx` then falls back to `nginx -s reload`; override with `nginx.reload_command` / `nginx.validate_command`.

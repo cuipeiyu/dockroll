@@ -254,7 +254,7 @@ if [ ! -f "$CONFIG_FILE" ]; then
 # db_path: /var/lib/dockworker/dockworker.db
 # auth_token: ""            # set this before exposing /internal/deploy publicly via nginx
 # docker_host: unix:///var/run/docker.sock
-# port_pool: "81-89"
+# port_pool: "30000-50000"  # host-port scheme; random free port picked per deploy
 # nginx:
 #   mode: auto              # auto | host | docker
 #   # container: nginx

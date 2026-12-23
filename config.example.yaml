@@ -14,8 +14,9 @@ auth_token: ""
 # Docker daemon address
 docker_host: unix:///var/run/docker.sock
 
-# Host port pool (used by the host / host-network nginx scheme only)
-port_pool: "81-89"
+# Host port pool (host / host-network nginx scheme only). Unset -> "30000-50000";
+# one free port is picked randomly per deploy. Supports ranges and comma lists.
+port_pool: "30000-50000"
 
 nginx:
   # auto: auto-detect; or set explicitly to host or docker

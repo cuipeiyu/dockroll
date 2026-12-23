@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	randv2 "math/rand/v2"
 	"net"
 	"net/http"
 	"regexp"
@@ -45,7 +46,7 @@ type Deployer struct {
 	dk   *docker.Client
 	ng   *nginx.Manager
 	log  *slog.Logger
-	pool []int
+	pool []int // host port candidates from port_pool (default 30000-50000)
 
 	svcLocks sync.Map // name -> *sync.Mutex
 
@@ -59,9 +60,6 @@ func New(cfg *config.Config, st *store.Store, dk *docker.Client, ng *nginx.Manag
 	pool, err := config.ParsePortPool(cfg.PortPool)
 	if err != nil {
 		return nil, fmt.Errorf("port_pool: %w", err)
-	}
-	if ng.Kind() == nginx.AddressHostPort && len(pool) == 0 {
-		return nil, fmt.Errorf("port_pool is empty")
 	}
 	d := &Deployer{
 		cfg:      cfg,
@@ -200,9 +198,22 @@ func (d *Deployer) inspectRef(ctx context.Context, id string) (*containerRef, er
 			ref.endpoint = net.JoinHostPort(nw.IPAddress, strconv.Itoa(ref.containerPort))
 		}
 	} else {
+		port := 0
 		if p, err := strconv.Atoi(ins.Config.Labels[LabelPort]); err == nil && p > 0 {
-			ref.hostPort = p
-			ref.endpoint = net.JoinHostPort("127.0.0.1", strconv.Itoa(p))
+			port = p
+		}
+		if port == 0 && ref.containerPort > 0 {
+			// Fallback for containers created without the port label.
+			for _, b := range ins.NetworkSettings.Ports[fmt.Sprintf("%d/tcp", ref.containerPort)] {
+				if p, err := strconv.Atoi(b.HostPort); err == nil && p > 0 {
+					port = p
+					break
+				}
+			}
+		}
+		if port > 0 {
+			ref.hostPort = port
+			ref.endpoint = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 		}
 	}
 	return ref, nil
@@ -219,6 +230,8 @@ func (d *Deployer) mkServer(addr string, weight int) nginx.Server {
 
 // --- ports ------------------------------------------------------------------
 
+// allocPort picks a free port from the configured port_pool (default 30000-50000).
+// A random starting offset is scanned so consecutive deploys spread over the pool.
 func (d *Deployer) allocPort(ctx context.Context, service string) (int, error) {
 	d.allocMu.Lock()
 	defer d.allocMu.Unlock()
@@ -242,7 +255,10 @@ func (d *Deployer) allocPort(ctx context.Context, service string) (int, error) {
 			}
 		}
 	}
-	for _, p := range d.pool {
+	n := len(d.pool)
+	start := randv2.IntN(n)
+	for i := 0; i < n; i++ {
+		p := d.pool[(start+i)%n]
 		if used[p] {
 			continue
 		}
@@ -254,7 +270,7 @@ func (d *Deployer) allocPort(ctx context.Context, service string) (int, error) {
 		d.reserved[p] = service
 		return p, nil
 	}
-	return 0, fmt.Errorf("no free port in pool %s", d.cfg.PortPool)
+	return 0, fmt.Errorf("no free port in port_pool %s", d.cfg.PortPool)
 }
 
 func (d *Deployer) releasePort(p int) {

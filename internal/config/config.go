@@ -68,7 +68,7 @@ func defaults() *Config {
 		Listen:     "127.0.0.1:9000",
 		DBPath:     "/var/lib/dockworker/dockworker.db",
 		DockerHost: "unix:///var/run/docker.sock",
-		PortPool:   "81-89",
+		PortPool:   "30000-50000",
 		Defaults: Defaults{
 			HealthPath:    "/healthz",
 			CanarySeconds: 120,
@@ -135,7 +135,7 @@ func (c *Config) normalize() {
 		c.DockerHost = "unix:///var/run/docker.sock"
 	}
 	if strings.TrimSpace(c.PortPool) == "" {
-		c.PortPool = "81-89"
+		c.PortPool = "30000-50000"
 	}
 	if c.Defaults.HealthPath == "" {
 		c.Defaults.HealthPath = "/healthz"
@@ -173,7 +173,8 @@ func (c *Config) normalize() {
 	}
 }
 
-// ParsePortPool accepts ranges and comma separated lists: "81-89", "8080,8081,9000-9002".
+// ParsePortPool parses a port pool spec: ranges and comma separated lists,
+// e.g. "30000-50000", "81-89", "8080,8081,9000-9002".
 func ParsePortPool(spec string) ([]int, error) {
 	var ports []int
 	seen := map[int]bool{}
@@ -199,9 +200,6 @@ func ParsePortPool(spec string) ([]int, error) {
 		}
 		if lo > 65535 || hi > 65535 {
 			return nil, fmt.Errorf("port out of range in %q", part)
-		}
-		if hi-lo > 1023 {
-			return nil, fmt.Errorf("port range %q too large", part)
 		}
 		for p := lo; p <= hi; p++ {
 			if !seen[p] {
