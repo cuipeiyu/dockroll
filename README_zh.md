@@ -7,53 +7,46 @@
 [![Go version](https://img.shields.io/github/go-mod/go-version/cuipeiyu/dockworker)](https://github.com/cuipeiyu/dockworker/blob/main/go.mod)
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20darwin-lightgrey)](https://github.com/cuipeiyu/dockworker/blob/main/.github/workflows/release.yml)
 
-单机 Docker 的零停机部署守护进程：拉镜像、起新容器、健康检查、灰度加权、切流、回收旧容器与旧镜像，全流程自动完成。由宿主上的 systemd 托管，直接驱动 Docker，接管 nginx 的 upstream 配置。
+单机 Docker 的零停机部署守护进程：拉镜像、起新容器、健康检查、权重灰度、切流、回收旧容器与旧镜像。运行在宿主 systemd 下，直接驱动 Docker，管理 nginx upstream。
 
-- 单个静态二进制，无 CGO，零配置即可启动
-- 自动识别 nginx 形态：宿主机进程 / Docker 容器（`host` 网络或 bridge 网络）
-- 自动决定 upstream 地址方案：`127.0.0.1:<port>` 或 `<containerIP>:<containerPort>`
-- 权重观察期（默认 120 秒，新:旧 = 9:1），期间新容器不健康自动回滚
-- 状态与部署历史存 SQLite（纯 Go 驱动）
-- 部署 API 支持 JSON 或查询串
+- 单个静态二进制，无 CGO，零配置启动
+- 自动识别宿主 nginx 或 nginx 容器，并推导 upstream 地址方案
+- 权重观察期（默认 120s，新:旧 = 9:1），异常自动回滚
+- 状态与部署历史存 SQLite
 
 ## 工作流程
 
-一次部署（`POST /internal/deploy`）：
+`POST /internal/deploy`：
 
-1. 拉取镜像并 inspect，与当前容器镜像 ID 相同则直接成功（幂等）
-2. 从端口池随机取空闲端口（仅 host 端口方案；默认 `30000-50000`），创建并启动新容器
-3. 轮询健康检查 `http://<新端点><health_path>` 直到 2xx
-4. 写 nginx upstream：新 `weight=9` + 旧 `weight=1` → `nginx -t` → 重载（校验失败自动回滚配置，不动旧容器）
-5. 观察期（`canary_seconds`）：周期性复查新容器存活与健康，异常则把 upstream 切回旧容器并销毁新容器
-6. 观察期结束：upstream 只留新容器 → 重载 → `docker stop`（优雅退出）并移除旧容器
-7. 旧镜像若不再被任何容器使用则删除
+1. 拉取并 inspect 镜像，与现役容器相同则直接成功（幂等）
+2. 从 `port_pool`（默认 `30000-50000`，随机取空闲端口；仅 host 端口方案）取端口并启动新容器
+3. 轮询 `http://<新端点><health_path>` 直到 2xx
+4. 写 nginx upstream（新 `weight=9`、旧 `weight=1`），`nginx -t` 后重载；失败保留旧配置与旧容器
+5. 观察期（`canary_seconds`）：复查新容器，不健康则回滚
+6. 切到仅新容器，`docker stop` 并移除旧容器
+7. 删除不再被使用的旧镜像
 
-容器标签：`dockworker.service=<name>`、`dockworker.port=<宿主机端口>`、`dockworker.containerport=<容器端口>`。重启后以 Docker 实际状态为准对齐 SQLite，并清理中断部署遗留的容器。
+状态存 SQLite；容器标签（`dockworker.service`、`dockworker.port`、`dockworker.containerport`）用于重启后与 Docker 实际状态对齐。
 
-> 关于 WebSocket 等长连接：nginx 重载不会断开存量连接，权重只影响新连接。旧连接在 `docker stop` 时由应用自行优雅关闭（例如发 WebSocket close 帧并等待重连），`stop_timeout` 是硬上限。客户端具备重连能力时无需额外配置。
+> 长连接（WebSocket、SSE）：重载不断开已有连接，权重只影响新连接。旧连接在停止时由应用自行优雅关闭（如发 WebSocket close 帧）让客户端重连到新容器；`stop_timeout` 是硬上限。
 
 ## 一键安装
 
 ```bash
+# 新装/升级
 curl -fsSL https://raw.githubusercontent.com/cuipeiyu/dockworker/main/install.sh | sudo sh
 ```
 
-脚本全自动完成：
+- 识别系统/架构，下载对应 release 资产（`dockworker-<linux|darwin>-<amd64|arm64>`），校验 `SHA256SUMS`
+- 安装 `/usr/local/bin/dockworker`、配置模板（不存在才写）、`/var/lib/dockworker` 与 `dockworker.service`（Linux/systemd）；**不启动、不 enable**
+- 宿主有 nginx 且含 `conf.d` 时自动配置 upstream include，否则打印需手动添加的行
+- 重跑即升级：运行中的服务经终端确认后停止，升级完恢复运行；未运行的保持停止；自启状态不变
+- `--uninstall` 停用并移除 unit 与二进制（保留配置与数据）
+- macOS：只安装二进制
 
-- 按 `uname` 识别系统与架构，下载对应的 Release 资产 `dockworker-<linux|darwin>-<amd64|arm64>`，并用 `SHA256SUMS` 校验
-- 放置 `/usr/local/bin/dockworker`，写入配置模板 `/etc/dockworker/config.yaml`（已存在则跳过），创建数据目录 `/var/lib/dockworker`
-- Linux + systemd：写入 `dockworker.service` 并 `daemon-reload`；**不启动服务、不设置开机自启**，安装完按末尾提示执行 `systemctl enable --now dockworker`
-- 卸载分支（`--uninstall`）会 `disable --now` 并移除 unit 与二进制
-- 宿主机装有 nginx 且有 `/etc/nginx/conf.d` 时：自动写入 `/etc/nginx/conf.d/dockworker-upstreams.conf`（`include /etc/nginx/upstreams/*.conf;`），经 `nginx -T` 确认确实生效且 `nginx -t` 通过后重载；任一不满足则撤回并提示手动添加
-- macOS（darwin）无 systemd：只安装二进制
+输出语言随 locale（`DOCKWORKER_LANG=en|zh` 可覆盖）。脚本需要 root（写 `/usr/local/bin`、`/etc`、unit 并重载 nginx），统一用 `| sudo sh`；本地文件方式执行会自动通过 sudo 提权。
 
-安装完成后脚本会在末尾打印「下一步」：`systemctl enable --now dockworker`、状态与日志命令、配置文件位置、nginx 站点 `proxy_pass` 写法和首次部署的 `curl` 示例。
-
-脚本输出语言按系统 locale（`LC_ALL` / `LC_MESSAGES` / `LANG`）自动选择：中文环境输出中文，其他环境输出英文；可用 `DOCKWORKER_LANG=en|zh` 强制指定。
-
-**为什么必须 sudo**：脚本要写 `/usr/local/bin`、`/etc`、systemd 单元并重载 nginx。管道执行时标准输入已被脚本本身占用，无法在脚本内自动提权，所以正式用法统一是 `| sudo sh`；忘记加 sudo 会直接报错并打印正确命令。以本地文件方式执行（`sh ./install.sh`）时，检测到非 root 会自动通过 `sudo` 重新执行。
-
-带参数（经 `sh -s --`，日常不需要）：
+其他选项（`sh -s --`）：
 
 ```bash
 # 卸载（保留配置与数据）
@@ -64,13 +57,13 @@ sudo ./install.sh --local ./dist/dockworker-linux-amd64
 
 ### nginx 接入
 
-1. upstream include：一键脚本已尝试自动配置；若提示未生效（例如主配置没有 include `conf.d`，或 nginx 跑在容器里），在 `http {}` 中手动加入：
+1. upstream include——安装时能自动配就自动配；否则在 `http {}` 里手动加：
 
    ```nginx
    include /etc/nginx/upstreams/*.conf;
    ```
 
-2. 站点中把上游指向 dockworker 生成的 upstream（服务名 `-` 会转成 `_`）：
+2. 站点指向生成的 upstream（服务名 `-` 转 `_`）：
 
    ```nginx
    location / {
@@ -82,7 +75,7 @@ sudo ./install.sh --local ./dist/dockworker-linux-amd64
    }
    ```
 
-3. 需要从公网触发部署时，再暴露钩子并配置 `auth_token`：
+3. 公网触发部署：暴露钩子并设置 `auth_token`：
 
    ```nginx
    location = /internal/deploy {
@@ -93,7 +86,7 @@ sudo ./install.sh --local ./dist/dockworker-linux-amd64
 
 ### upstream 文件归属
 
-每个服务一份文件 `<upstream_dir>/<service>.conf`。dockworker **只拥有 `server` 行**——文件里的其他内容（upstream 头、`keepalive`、你自己的指令）都是你的，不会被碰。思路同 STM32CubeMX 生成的 `USER CODE BEGIN/END` 区块：
+每个服务一份 `<upstream_dir>/<service>.conf`。dockworker 只管两条标记之间的 `server` 行，其余内容逐字节保留（类似 `USER CODE BEGIN/END`）：
 
 ```nginx
 upstream dockworker_api {
@@ -105,24 +98,20 @@ upstream dockworker_api {
 }
 ```
 
-- 文件不存在：由 dockworker 新建 `upstream` 块并带标记（脚手架只写这一次，之后只托管标记内的行）
-- 文件已存在且含标记：只替换两条标记之间的行（临时文件 + rename 原子替换），upstream 头、`keepalive` 以及标记之前/之后的内容逐字节保留
-- 文件已存在但没有标记：部署直接报错、文件保持原样——要么自己用标记行包住要托管的 server 列表，要么删掉文件让 dockworker 重建；旧版整文件格式（`# managed by dockworker, do not edit`）会自动迁移
-- 标记内部改的内容下次部署会被覆盖，自己的指令请写在标记之外
-- 你在标记之外加的 `server` 行（同一 upstream 内或其他 upstream 块）dockworker 永远不改写、不删除，它们就是常驻后端；只有标记内的 server 列表由工具托管
+- 文件不存在：一次性创建 `upstream` 骨架并带标记，之后只重写标记内的 `server` 行
+- 已有文件但没有标记：部署报错，文件不动
+- 标记外自己加的 `server` 行不归 dockworker 管，不会被改写或删除
 
 ## HTTP API
 
-监听 `127.0.0.1:9000`（默认）。设置了 `auth_token` 时需带 `Authorization: Bearer <token>` 或 `X-Dockworker-Token`。
+默认监听 `127.0.0.1:9000`。设置 `auth_token` 后需带 `Authorization: Bearer <token>` 或 `X-Dockworker-Token`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/internal/deploy` | 触发部署，`{"name":"api","image":"repo/api:1.2.3"}`，也接受 `?name=&image=`；返回 `202` 与 `job_id`，同一服务并发部署返回 `409` |
-| GET | `/internal/jobs/{id}` | 查询部署进度：`status`（queued/running/succeeded/failed）、`step`、`error` 等 |
-| GET | `/internal/services` | 列出服务及生效配置、当前容器、端点、运行状态 |
+| GET | `/internal/jobs/{id}` | 部署进度：`status`（queued/running/succeeded/failed）、`step`、`error`、时间 |
+| GET | `/internal/services` | 服务及生效配置、当前容器、端点、运行状态 |
 | GET | `/healthz` | 健康检查，返回版本 |
-
-示例：
 
 ```bash
 curl -s -X POST http://127.0.0.1:9000/internal/deploy \
@@ -135,7 +124,7 @@ curl -s http://127.0.0.1:9000/internal/services
 
 ## 配置
 
-配置文件可选，默认 `/etc/dockworker/config.yaml`，缺失时用内置默认值。完整示例见 [config.example.yaml](config.example.yaml)。关键项：
+配置文件可选（`/etc/dockworker/config.yaml`），缺失时用内置默认值。完整注释示例：[config.example.yaml](config.example.yaml)。
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
@@ -143,53 +132,35 @@ curl -s http://127.0.0.1:9000/internal/services
 | `db_path` | `/var/lib/dockworker/dockworker.db` | SQLite 文件 |
 | `auth_token` | 空 | API 令牌，空则不校验 |
 | `docker_host` | `unix:///var/run/docker.sock` | 也可用 `DOCKER_HOST` 环境变量 |
-| `port_pool` | `30000-50000` | 宿主机端口池（仅 host 端口方案）；每次部署随机取一个空闲端口，支持 `a-b` 区间与逗号列表 |
-| `nginx.mode` | `auto` | `auto` 自动探测；`host` / `docker` 显式指定 |
+| `port_pool` | `30000-50000` | 宿主机端口池（仅 host 端口方案）；每次部署随机取空闲端口，支持区间与逗号列表 |
+| `nginx.mode` | `auto` | `auto` 自动探测；或强制 `host` / `docker` |
 | `nginx.container` | 空 | 多个 nginx 容器时指定名称 |
 | `nginx.network` | 空 | nginx 容器多个网络时指定 |
-| `nginx.upstream_dir` | `/etc/nginx/upstreams` | upstream 文件目录，需被 nginx include |
+| `nginx.upstream_dir` | `/etc/nginx/upstreams` | upstream 目录，需被 nginx include |
 | `defaults.health_path` | `/healthz` | 健康检查路径 |
-| `defaults.canary_seconds` | `120` | 灰度观察期（0 则直接切换） |
+| `defaults.canary_seconds` | `120` | 观察期（0 则直接切换） |
 | `defaults.weight_new` / `weight_old` | `9` / `1` | 观察期权重 |
 | `defaults.stop_timeout` | `15` | `docker stop` 优雅退出等待秒数 |
 | `defaults.health_timeout` | `60` | 新容器健康检查超时 |
 | `defaults.max_fails` / `fail_timeout` / `keepalive` | `2` / `10` / `16` | 写入 upstream 的参数 |
 | `services.<name>` | | 按服务覆盖：`container_port`、`health_path`、`env`、`volumes`、`canary_seconds`、`weight_new`、`weight_old`、`stop_timeout` |
 
-服务名规则：`^[a-z0-9][a-z0-9_-]{0,31}$`。服务定义不需要提前建，首次部署时自动落库；`services` 段只用于覆盖默认值（环境变量、挂载卷等）。
+服务名规则 `^[a-z0-9][a-z0-9_-]{0,31}$`，首次部署时自动登记，`services` 段只用于覆盖默认值（环境变量、挂载卷等）。命令行参数：`--config`、`--listen`、`--db`、`--docker-host`、`--version`。
 
-命令行参数：`--config`、`--listen`、`--db`、`--docker-host`、`--version`（优先级高于配置与环境变量）。
+## 自动探测
 
-## 自动探测规则
-
-启动时探测 nginx 形态（`nginx.mode: auto`）：
-
-- **docker**：存在运行中的 nginx 容器（镜像名包含 `nginx`，或由 `nginx.container` 指定）。若宿主 nginx 同时存在或容器多于一个，启动失败并提示显式设置
-- **host**：`/run/nginx.pid`（或 `/var/run/nginx.pid`）指向存活 nginx 进程，或 systemd 的 `nginx` 单元处于 active
-
-地址方案由形态推导：
+`nginx.mode: auto` 时，找运行中的 nginx 容器（镜像名含 `nginx`，或 `nginx.container` 指定），或宿主活的 nginx 进程 / systemd 单元；有歧义或都没有则启动失败。
 
 | nginx 形态 | upstream 地址 | 新容器 |
 |---|---|---|
-| 宿主进程 / 容器 `network_mode: host` | `127.0.0.1:<port_pool 中的端口>` | 发布 `-p 127.0.0.1:<port>:<容器端口>` |
-| 容器 bridge/自定义网络 | `<containerIP>:<容器端口>` | 加入同一网络，不发布宿主机端口 |
+| 宿主进程 / host 网络容器 | `127.0.0.1:<port_pool 中的端口>` | 发布 `-p 127.0.0.1:<port>:<容器端口>` |
+| bridge / 自定义网络容器 | `<容器IP>:<容器端口>` | 加入同一网络，不发布宿主端口 |
 
-宿主模式下重载依次尝试 `systemctl reload nginx` → `nginx -s reload`，可用 `nginx.reload_command` / `nginx.validate_command` 覆盖。
+host 模式重载先试 `systemctl reload nginx`，退回 `nginx -s reload`；可用 `nginx.reload_command` / `nginx.validate_command` 覆盖。
 
 ## 从源码构建与发布
 
-需要 Go 1.26+。
-
-**发布**：推送 `v*` 标签（如 `git tag v0.1.0 && git push --tags`）触发 `.github/workflows/release.yml`，自动测试、交叉编译并创建 GitHub Release。产物为四个静态二进制加 `SHA256SUMS`：
-
-```
-dockworker-linux-amd64   dockworker-linux-arm64
-dockworker-darwin-amd64  dockworker-darwin-arm64
-```
-
-`install.sh` 默认下载的 `dockworker-linux-<arch>` 即 Release 资产名。
-
-**本地构建**（与 workflow 等价）：
+需要 Go 1.26+。推送 `v*` 标签会触发 `.github/workflows/release.yml`，测试、交叉编译并发布 GitHub Release：`dockworker-{linux,darwin}-{amd64,arm64}` 与 `SHA256SUMS`。
 
 ```bash
 make build      # 本机平台 → dist/dockworker
@@ -197,14 +168,14 @@ make release    # 四个平台 → dist/dockworker-{linux,darwin}-{amd64,arm64} 
 make test
 ```
 
-构建参数：`CGO_ENABLED=0`、`-trimpath`、`-tags netgo,osusergo`、`-ldflags "-s -w -X main.version=<tag>"`。工程无 CGO 依赖，产物是完全静态链接的二进制，不依赖 glibc（等同 musl 静态构建的效果），因此不需要 musl 交叉工具链。
+纯 Go 静态构建（`CGO_ENABLED=0`、`-trimpath`、`-tags netgo,osusergo`、`-ldflags "-s -w -X main.version=<tag>"`），不需要 musl 工具链。
 
 ## 限制
 
-- 仅支持 Linux（systemd 建议，用于开机自启）
+- 仅支持 Linux（systemd 建议用于开机自启）
 - 一个 nginx 实例对应一个 dockworker；nginx 需能访问上述两种地址方案之一
-- 需要 root 或可访问 docker.sock、可执行 nginx 命令的权限
-- 单实例部署（SQLite 单写者）；不支持多节点
+- 需要 root，或可访问 `docker.sock`、可执行 nginx 命令的权限
+- 单实例（SQLite 单写者）；不支持多节点
 
 ## 许可证
 

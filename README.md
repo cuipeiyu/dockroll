@@ -7,53 +7,46 @@ English | [简体中文](README_zh.md)
 [![Go version](https://img.shields.io/github/go-mod/go-version/cuipeiyu/dockworker)](https://github.com/cuipeiyu/dockworker/blob/main/go.mod)
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20darwin-lightgrey)](https://github.com/cuipeiyu/dockworker/blob/main/.github/workflows/release.yml)
 
-A zero-downtime deployment daemon for single-host Docker: pulls images, starts new containers, health-checks them, shifts traffic by weight, cuts over, and reclaims old containers and images — all automatically. It runs on the host under systemd, drives Docker directly, and takes over nginx's upstream configuration.
+A zero-downtime deployment daemon for single-host Docker: pulls images, starts new containers, health-checks them, shifts traffic by weight, cuts over, and reclaims old containers and images. Runs under systemd on the host, drives Docker directly, and manages nginx upstreams.
 
-- Single static binary, no CGO, runs with zero config
-- Auto-detects how nginx is deployed: host process or Docker container (host or bridge network)
-- Automatically derives the upstream address scheme: `127.0.0.1:<port>` or `<containerIP>:<containerPort>`
-- Weighted canary window (default 120s, new:old = 9:1), rolling back automatically when the new container turns unhealthy
-- State and deployment history in SQLite (pure Go driver)
-- Deploy API accepts JSON body or query string
+- Single static binary, no CGO, zero-config startup
+- Auto-detects host nginx or an nginx container and derives the upstream address scheme
+- Weighted canary window (default 120s, new:old = 9:1) with automatic rollback
+- Deployment state and history in SQLite
 
 ## How a deployment works
 
-A deployment (`POST /internal/deploy`):
+`POST /internal/deploy`:
 
-1. Pull the image and inspect it; if its image ID matches the running container, succeed immediately (idempotent)
-2. Pick a free port from the port pool for the host-port scheme (default `30000-50000`, random pick), then create and start the new container
-3. Poll `http://<new endpoint><health_path>` until it returns 2xx
-4. Write the nginx upstream: new `weight=9` + old `weight=1` → `nginx -t` → reload (on validation failure the file is restored and the old container is untouched)
-5. Canary window (`canary_seconds`): periodically re-check that the new container is running and healthy; otherwise switch the upstream back to the old container and discard the new one
-6. After the window: upstream keeps only the new container → reload → `docker stop` (graceful) and remove the old container
-7. Delete the old image if no container uses it anymore
+1. Pull and inspect the image; if it matches the running container, succeed (idempotent)
+2. Pick a free port from `port_pool` (host-port scheme only) and start the new container
+3. Poll `http://<new endpoint><health_path>` until 2xx
+4. Write the nginx upstream (new `weight=9`, old `weight=1`), run `nginx -t` and reload; on failure the old config and container are kept
+5. Canary window (`canary_seconds`): re-check the new container; roll back if it turns unhealthy
+6. Cut over to the new container only, then `docker stop` and remove the old one
+7. Remove the old image if nothing uses it
 
-Container labels: `dockworker.service=<name>`, `dockworker.port=<host port>`, `dockworker.containerport=<container port>`. After a restart, dockworker reconciles SQLite against the actual Docker state and cleans up containers left behind by an interrupted deployment.
+State lives in SQLite; container labels (`dockworker.service`, `dockworker.port`, `dockworker.containerport`) let dockworker reconcile with Docker after a restart.
 
-> WebSockets and other long-lived connections: an nginx reload does not drop established connections, and weights only affect new connections. Existing connections are closed by the application on `docker stop` (for example, send a WebSocket close frame and let clients reconnect); `stop_timeout` is the hard limit. Clients that reconnect automatically need no extra configuration.
+> Long-lived connections (WebSocket, SSE): a reload keeps established connections and weights only affect new ones. Close them in your app on stop (e.g. a WebSocket close frame) so clients reconnect to the new container; `stop_timeout` is the hard limit.
 
 ## One-line install
 
 ```bash
+# Install / upgrade
 curl -fsSL https://raw.githubusercontent.com/cuipeiyu/dockworker/main/install.sh | sudo sh
 ```
 
-The script performs everything automatically:
+- Detects OS/arch, downloads the matching release asset (`dockworker-<linux|darwin>-<amd64|arm64>`), verifies `SHA256SUMS`
+- Installs `/usr/local/bin/dockworker`, the config template (if absent), `/var/lib/dockworker`, and the `dockworker.service` unit on Linux/systemd; the service is **not started or enabled**
+- Configures the nginx upstream include when a host nginx with `conf.d` is present, otherwise prints the line to add
+- Re-running upgrades: a running service is stopped after confirmation on the terminal and restored to running afterwards; a stopped one stays stopped; enabled state is unchanged
+- `--uninstall` stops and disables the service, removing the unit and binary (config and data are kept)
+- macOS: binary only
 
-- Detects OS and architecture via `uname`, downloads the matching release asset `dockworker-<linux|darwin>-<amd64|arm64>`, and verifies it against `SHA256SUMS`
-- Installs `/usr/local/bin/dockworker`, writes the config template `/etc/dockworker/config.yaml` (skipped if present), creates `/var/lib/dockworker`
-- Linux + systemd: writes `dockworker.service` and runs `daemon-reload`; the service is **not started and not enabled at boot** — follow the printed next steps with `systemctl enable --now dockworker`
-- `--uninstall` disables and stops the service, then removes the unit and the binary
-- When host nginx exists and `/etc/nginx/conf.d` exists: writes `/etc/nginx/conf.d/dockworker-upstreams.conf` (`include /etc/nginx/upstreams/*.conf;`), confirms via `nginx -T` that it is actually loaded and `nginx -t` passes, then reloads; otherwise the file is removed and a manual step is printed
-- macOS (darwin) has no systemd: only the binary is installed
+Output language follows the locale (`DOCKWORKER_LANG=en|zh` overrides). The script needs root (writes `/usr/local/bin`, `/etc`, the unit, reloads nginx) — always run it through `| sudo sh`; a local-file run (`sh ./install.sh`) re-executes through sudo automatically.
 
-Output language is picked from the locale (`LC_ALL` / `LC_MESSAGES` / `LANG`): Chinese locales get Chinese messages, everything else gets English. Force it with `DOCKWORKER_LANG=en|zh`.
-
-When done, the script prints "Next steps": `systemctl enable --now dockworker`, status/log commands, config file location, the nginx `proxy_pass` snippet, and a first-deploy `curl` example.
-
-**Why sudo is required**: the script writes `/usr/local/bin`, `/etc`, the systemd unit and reloads nginx. When piped, stdin is occupied by the script itself, so it cannot elevate on its own — always use `| sudo sh`; forgetting sudo fails with the correct command printed. When executed as a local file (`sh ./install.sh`), a non-root run re-executes itself through `sudo`.
-
-Extra options (via `sh -s --`, not needed for normal use):
+Extra options (via `sh -s --`):
 
 ```bash
 # Uninstall (keeps config and data)
@@ -64,13 +57,13 @@ sudo ./install.sh --local ./dist/dockworker-linux-amd64
 
 ### Wiring up nginx
 
-1. Upstream include: the installer tries to configure this automatically; if it reports that it could not (for example the main config does not include `conf.d`, or nginx runs in a container), add this inside `http {}` manually:
+1. Upstream include — auto-configured by the installer when possible; otherwise add inside `http {}`:
 
    ```nginx
    include /etc/nginx/upstreams/*.conf;
    ```
 
-2. Point your site upstream at the upstream block generated by dockworker (`-` in service names is turned into `_`):
+2. Point your site at the generated upstream (`-` in service names becomes `_`):
 
    ```nginx
    location / {
@@ -82,7 +75,7 @@ sudo ./install.sh --local ./dist/dockworker-linux-amd64
    }
    ```
 
-3. To trigger deployments from the public internet, expose the hook and set `auth_token`:
+3. To trigger deploys from the public internet, expose the hook and set `auth_token`:
 
    ```nginx
    location = /internal/deploy {
@@ -93,7 +86,7 @@ sudo ./install.sh --local ./dist/dockworker-linux-amd64
 
 ### Upstream file ownership
 
-Each service has its own file `<upstream_dir>/<service>.conf`. dockworker only owns the **`server` lines** — everything else in the file (upstream header, `keepalive`, your own directives) is yours and stays untouched. Same idea as the `USER CODE BEGIN/END` sections in STM32CubeMX-generated code:
+Each service has its own file `<upstream_dir>/<service>.conf`. dockworker only owns the `server` lines between the markers; everything else is yours and preserved byte for byte (like `USER CODE BEGIN/END`):
 
 ```nginx
 upstream dockworker_api {
@@ -105,15 +98,13 @@ upstream dockworker_api {
 }
 ```
 
-- File does not exist: dockworker creates the `upstream` block with the markers (the scaffold is written once, only the marked lines are owned afterwards).
-- File exists with markers: only the lines between the markers are replaced (atomic temp file + rename); upstream header, `keepalive`, and anything before/after the markers is preserved byte for byte.
-- File exists without markers: the deploy fails with an explicit error and the file is left untouched — either add the marker lines around the server list you want managed, or remove the file so dockworker recreates it. Files in the old whole-file format (`# managed by dockworker, do not edit`) are migrated automatically.
-- Edits inside the markers are overwritten on the next deploy; keep your own directives outside them.
-- `server` lines you add outside the markers (in this upstream or in any other upstream block in the same file) are never rewritten or removed by dockworker — they simply become permanent backends. Only the marked server list is tool-managed.
+- New file: the `upstream` scaffold is created once; afterwards only the marked `server` lines are rewritten
+- Existing file without markers: the deploy fails and the file is left untouched
+- `server` lines you add outside the markers are never rewritten or removed by dockworker
 
 ## HTTP API
 
-Listens on `127.0.0.1:9000` by default. When `auth_token` is set, requests must carry `Authorization: Bearer <token>` or `X-Dockworker-Token`.
+Listens on `127.0.0.1:9000` by default. With `auth_token` set, requests need `Authorization: Bearer <token>` or `X-Dockworker-Token`.
 
 | Method | Path | Description |
 |---|---|---|
@@ -121,8 +112,6 @@ Listens on `127.0.0.1:9000` by default. When `auth_token` is set, requests must 
 | GET | `/internal/jobs/{id}` | Deployment progress: `status` (queued/running/succeeded/failed), `step`, `error`, timestamps |
 | GET | `/internal/services` | Services with effective settings, current container, endpoint and running state |
 | GET | `/healthz` | Health check, returns the version |
-
-Example:
 
 ```bash
 curl -s -X POST http://127.0.0.1:9000/internal/deploy \
@@ -135,7 +124,7 @@ curl -s http://127.0.0.1:9000/internal/services
 
 ## Configuration
 
-The config file is optional: defaults to `/etc/dockworker/config.yaml` and built-in defaults apply when absent. See [config.example.yaml](config.example.yaml) for the full commented example. Key options:
+The config file is optional (`/etc/dockworker/config.yaml`); built-in defaults apply when absent. Full commented example: [config.example.yaml](config.example.yaml).
 
 | Key | Default | Description |
 |---|---|---|
@@ -143,7 +132,7 @@ The config file is optional: defaults to `/etc/dockworker/config.yaml` and built
 | `db_path` | `/var/lib/dockworker/dockworker.db` | SQLite file |
 | `auth_token` | empty | API token; empty disables auth |
 | `docker_host` | `unix:///var/run/docker.sock` | `DOCKER_HOST` env var works too |
-| `port_pool` | `30000-50000` | Host port pool for the host-port scheme; one free port is picked randomly per deploy. Supports `a-b` ranges and comma lists |
+| `port_pool` | `30000-50000` | Host port pool (host-port scheme); a random free port is picked per deploy. Ranges and comma lists |
 | `nginx.mode` | `auto` | `auto` detect; or force `host` / `docker` |
 | `nginx.container` | empty | nginx container name when several exist |
 | `nginx.network` | empty | Network name when the nginx container has several |
@@ -156,40 +145,22 @@ The config file is optional: defaults to `/etc/dockworker/config.yaml` and built
 | `defaults.max_fails` / `fail_timeout` / `keepalive` | `2` / `10` / `16` | Parameters written into the upstream |
 | `services.<name>` | | Per-service overrides: `container_port`, `health_path`, `env`, `volumes`, `canary_seconds`, `weight_new`, `weight_old`, `stop_timeout` |
 
-Service name rule: `^[a-z0-9][a-z0-9_-]{0,31}$`. Services do not need to be declared up front — they are registered on first deploy; the `services` section only overrides defaults (env vars, volumes, etc.).
+Service names match `^[a-z0-9][a-z0-9_-]{0,31}$` and are registered on first deploy; the `services` section only overrides defaults (env, volumes, etc.). CLI flags: `--config`, `--listen`, `--db`, `--docker-host`, `--version`.
 
-CLI flags: `--config`, `--listen`, `--db`, `--docker-host`, `--version` (take precedence over config and environment).
+## Auto-detection
 
-## Auto-detection rules
-
-At startup dockworker detects the nginx deployment (`nginx.mode: auto`):
-
-- **docker**: a running container whose image name contains `nginx`, or the one named by `nginx.container`. Multiple containers, or a host nginx alongside, fail startup with an explicit hint
-- **host**: `/run/nginx.pid` (or `/var/run/nginx.pid`) points to a live nginx process, or the systemd `nginx` unit is active
-
-The address scheme follows from the detected mode:
+With `nginx.mode: auto`, dockworker looks for a running nginx container (image name contains `nginx`, or `nginx.container`) or a live host nginx process / systemd unit; ambiguity or nothing found fails startup.
 
 | nginx deployment | Upstream address | New container |
 |---|---|---|
-| Host process / container with `network_mode: host` | `127.0.0.1:<port from port_pool>` | Published with `-p 127.0.0.1:<port>:<container port>` |
+| Host process / host-network container | `127.0.0.1:<port from port_pool>` | Published with `-p 127.0.0.1:<port>:<container port>` |
 | Container on bridge / custom network | `<containerIP>:<container port>` | Joined to the same network, no host port published |
 
-In host mode reload tries `systemctl reload nginx` then falls back to `nginx -s reload`; override with `nginx.reload_command` / `nginx.validate_command`.
+Host-mode reload tries `systemctl reload nginx`, falling back to `nginx -s reload`; override with `nginx.reload_command` / `nginx.validate_command`.
 
 ## Build and release
 
-Requires Go 1.26+.
-
-**Release**: pushing a `v*` tag (e.g. `git tag v0.1.0 && git push --tags`) triggers `.github/workflows/release.yml`, which tests, cross-compiles and creates a GitHub Release with four static binaries plus `SHA256SUMS`:
-
-```
-dockworker-linux-amd64   dockworker-linux-arm64
-dockworker-darwin-amd64  dockworker-darwin-arm64
-```
-
-The `dockworker-linux-<arch>` asset name is what `install.sh` downloads.
-
-**Local build** (equivalent to the workflow):
+Requires Go 1.26+. Pushing a `v*` tag runs `.github/workflows/release.yml`, which tests, cross-compiles and publishes a GitHub Release with `dockworker-{linux,darwin}-{amd64,arm64}` plus `SHA256SUMS`.
 
 ```bash
 make build      # host platform -> dist/dockworker
@@ -197,7 +168,7 @@ make release    # four targets -> dist/dockworker-{linux,darwin}-{amd64,arm64} +
 make test
 ```
 
-Build flags: `CGO_ENABLED=0`, `-trimpath`, `-tags netgo,osusergo`, `-ldflags "-s -w -X main.version=<tag>"`. The project has no CGO dependencies, so the binaries are fully static and glibc-independent (equivalent to a musl static build); no musl cross toolchain is needed.
+Builds are static pure-Go (`CGO_ENABLED=0`, `-trimpath`, `-tags netgo,osusergo`, `-ldflags "-s -w -X main.version=<tag>"`); no musl toolchain needed.
 
 ## Limitations
 

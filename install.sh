@@ -18,6 +18,13 @@ RAW_URL="https://raw.githubusercontent.com/${REPO}/main/install.sh"
 VERSION="${DOCKWORKER_VERSION:-latest}"
 LOCAL_BIN=""
 UNINSTALL=0
+FORCE=0
+
+# Upgrade bookkeeping: remember the pre-upgrade state so it can be restored.
+IS_UPGRADE=0
+WAS_ENABLED=""
+WAS_ACTIVE=""
+STOPPED_FOR_UPGRADE=0
 
 CONFIG_DIR="/etc/dockworker"
 CONFIG_FILE="${CONFIG_DIR}/config.yaml"
@@ -59,6 +66,18 @@ say_err() {
 }
 detect_lang
 
+cleanup() {
+	if [ "$STOPPED_FOR_UPGRADE" -eq 1 ]; then
+		STOPPED_FOR_UPGRADE=0
+		systemctl start dockworker >/dev/null 2>&1 ||
+			say_err "Note: failed to restart dockworker; check: journalctl -u dockworker" \
+				"提示: 重新启动 dockworker 失败，请查看: journalctl -u dockworker"
+	fi
+	if [ -n "${TMP:-}" ] && [ -d "$TMP" ]; then
+		rm -rf "$TMP"
+	fi
+}
+
 usage() {
 	if [ "$LANG_CODE" = "zh" ]; then
 		cat <<'EOF'
@@ -72,6 +91,7 @@ dockworker 一键安装脚本
   --version <tag>   安装指定版本（默认就是最新版，一般无需指定）
   --local <path>    使用本地二进制文件，不下载（调试用）
   --uninstall       卸载（保留 /etc/dockworker 与 /var/lib/dockworker）
+  --force           升级时自动同意停止正在运行的服务（非交互）
   -h, --help        显示本帮助
 
 环境变量:
@@ -90,6 +110,7 @@ Options:
   --version <tag>   Install a specific version (defaults to latest; usually unnecessary)
   --local <path>    Use a local binary instead of downloading (for debugging)
   --uninstall       Uninstall (keeps /etc/dockworker and /var/lib/dockworker)
+  --force           Skip confirmation when stopping a running service during upgrade (non-interactive)
   -h, --help        Show this help
 
 Environment:
@@ -113,6 +134,10 @@ while [ $# -gt 0 ]; do
 		;;
 	--uninstall)
 		UNINSTALL=1
+		shift
+		;;
+	--force)
+		FORCE=1
 		shift
 		;;
 	-h | --help)
@@ -203,7 +228,7 @@ else
 fi
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' 0
+trap 'cleanup' 0
 trap 'exit 130' INT TERM
 
 if [ -n "$SRC" ]; then
@@ -239,6 +264,49 @@ else
 		fi
 	else
 		say_err "Note: could not fetch SHA256SUMS, skipping checksum verification" "提示: 未能获取 SHA256SUMS，跳过校验"
+	fi
+fi
+
+# --- upgrade: remember state, confirm stopping a running service ---------------
+if [ "$OS" = "linux" ] && command -v systemctl >/dev/null 2>&1 && [ -f "$UNIT_PATH" ]; then
+	IS_UPGRADE=1
+	WAS_ENABLED="$(systemctl is-enabled dockworker 2>/dev/null || true)"
+	WAS_ACTIVE="$(systemctl is-active dockworker 2>/dev/null || true)"
+
+	if [ "$WAS_ACTIVE" = "active" ]; then
+		confirmed=0
+		if [ "$FORCE" -eq 1 ]; then
+			confirmed=1
+		elif [ -r /dev/tty ]; then
+			say "dockworker is currently running. Upgrading needs to stop it; its previous state will be restored afterwards." \
+				"dockworker 正在运行。升级需要先停止服务，升级完成后会恢复原来的运行/自启状态。"
+			if [ "$LANG_CODE" = "zh" ]; then
+				printf '同意先停止服务并继续升级吗？[y/N] ' >&2
+			else
+				printf 'Stop the service and continue the upgrade? [y/N] ' >&2
+			fi
+			IFS= read -r ans < /dev/tty || ans=""
+			case "$ans" in
+			y | Y | yes | YES) confirmed=1 ;;
+			esac
+		else
+			say_err "dockworker is running, but there is no terminal to confirm stopping it." \
+				"dockworker 正在运行，但当前没有可交互的终端来确认停止。"
+			say_err "Re-run with --force, or stop the service first:" "请加 --force 重新执行（或先手动停止服务）:"
+			printf '  systemctl stop dockworker\n' >&2
+			printf '  curl -fsSL %s | sudo sh -s -- --force\n' "$RAW_URL" >&2
+			exit 1
+		fi
+		if [ "$confirmed" -ne 1 ]; then
+			say "Upgrade cancelled; nothing was changed." "已取消升级，未做任何改动。"
+			exit 0
+		fi
+		say "Stopping dockworker for the upgrade..." "正在停止 dockworker 以进行升级..."
+		if ! systemctl stop dockworker; then
+			say_err "Failed to stop dockworker; aborted before changing anything." "停止 dockworker 失败，未做任何改动，已中止。"
+			exit 1
+		fi
+		STOPPED_FOR_UPGRADE=1
 	fi
 fi
 
@@ -343,10 +411,41 @@ UNIT
 
 systemctl daemon-reload
 
+# --- restore state after an upgrade -------------------------------------------
+if [ "$IS_UPGRADE" -eq 1 ]; then
+	# Enabled state is never changed during upgrade: enabled stays enabled,
+	# disabled stays disabled. Re-assert enable in case the unit was missing.
+	if [ "$WAS_ENABLED" = "enabled" ]; then
+		systemctl enable dockworker >/dev/null 2>&1 || true
+	fi
+	if [ "$STOPPED_FOR_UPGRADE" -eq 1 ]; then
+		say "Restoring service state (start)..." "正在恢复服务状态（启动）..."
+		if systemctl start dockworker; then
+			STOPPED_FOR_UPGRADE=0
+			say "dockworker is running again." "dockworker 已恢复运行。"
+		else
+			STOPPED_FOR_UPGRADE=0
+			say_err "Failed to start dockworker after upgrade; check: journalctl -u dockworker" \
+				"升级后启动 dockworker 失败，请查看: journalctl -u dockworker"
+			exit 1
+		fi
+	fi
+fi
+
 echo
 "$BIN_PATH" --version
-say "Installed. Files and the systemd unit are in place; the service was NOT started and NOT enabled at boot." \
-	"安装完成。仅完成文件放置与 systemd 单元注册，未启动服务，也未设置开机自启。"
+if [ "$IS_UPGRADE" -eq 1 ]; then
+	if [ "$WAS_ACTIVE" = "active" ]; then
+		say "Upgraded. The service was running before; it was stopped and restored to running." \
+			"升级完成。服务原来在运行，已在升级后恢复运行。"
+	else
+		say "Upgraded. The service was not running before; it was left stopped (enabled state unchanged)." \
+			"升级完成。服务原来未运行，保持停止状态（开机自启状态未变）。"
+	fi
+else
+	say "Installed. Files and the systemd unit are in place; the service was NOT started and NOT enabled at boot." \
+		"安装完成。仅完成文件放置与 systemd 单元注册，未启动服务，也未设置开机自启。"
+fi
 
 if [ "$LANG_CODE" = "zh" ]; then
 	cat <<EOF
