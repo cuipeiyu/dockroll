@@ -91,6 +91,26 @@ sudo ./install.sh --local ./dist/dockworker-linux-amd64
    }
    ```
 
+### Upstream file ownership
+
+Each service has its own file `<upstream_dir>/<service>.conf`. dockworker only owns the **`server` lines** — everything else in the file (upstream header, `keepalive`, your own directives) is yours and stays untouched. Same idea as the `USER CODE BEGIN/END` sections in STM32CubeMX-generated code:
+
+```nginx
+upstream dockworker_api {
+    # dockworker:begin servers dockworker_api
+    server 127.0.0.1:30001 weight=9 max_fails=2 fail_timeout=10s;
+    server 127.0.0.1:30002 weight=1 max_fails=2 fail_timeout=10s;
+    # dockworker:end servers dockworker_api
+    keepalive 16;
+}
+```
+
+- File does not exist: dockworker creates the `upstream` block with the markers (the scaffold is written once, only the marked lines are owned afterwards).
+- File exists with markers: only the lines between the markers are replaced (atomic temp file + rename); upstream header, `keepalive`, and anything before/after the markers is preserved byte for byte.
+- File exists without markers: the deploy fails with an explicit error and the file is left untouched — either add the marker lines around the server list you want managed, or remove the file so dockworker recreates it. Files in the old whole-file format (`# managed by dockworker, do not edit`) are migrated automatically.
+- Edits inside the markers are overwritten on the next deploy; keep your own directives outside them.
+- `server` lines you add outside the markers (in this upstream or in any other upstream block in the same file) are never rewritten or removed by dockworker — they simply become permanent backends. Only the marked server list is tool-managed.
+
 ## HTTP API
 
 Listens on `127.0.0.1:9000` by default. When `auth_token` is set, requests must carry `Authorization: Bearer <token>` or `X-Dockworker-Token`.

@@ -91,6 +91,26 @@ sudo ./install.sh --local ./dist/dockworker-linux-amd64
    }
    ```
 
+### upstream 文件归属
+
+每个服务一份文件 `<upstream_dir>/<service>.conf`。dockworker **只拥有 `server` 行**——文件里的其他内容（upstream 头、`keepalive`、你自己的指令）都是你的，不会被碰。思路同 STM32CubeMX 生成的 `USER CODE BEGIN/END` 区块：
+
+```nginx
+upstream dockworker_api {
+    # dockworker:begin servers dockworker_api
+    server 127.0.0.1:30001 weight=9 max_fails=2 fail_timeout=10s;
+    server 127.0.0.1:30002 weight=1 max_fails=2 fail_timeout=10s;
+    # dockworker:end servers dockworker_api
+    keepalive 16;
+}
+```
+
+- 文件不存在：由 dockworker 新建 `upstream` 块并带标记（脚手架只写这一次，之后只托管标记内的行）
+- 文件已存在且含标记：只替换两条标记之间的行（临时文件 + rename 原子替换），upstream 头、`keepalive` 以及标记之前/之后的内容逐字节保留
+- 文件已存在但没有标记：部署直接报错、文件保持原样——要么自己用标记行包住要托管的 server 列表，要么删掉文件让 dockworker 重建；旧版整文件格式（`# managed by dockworker, do not edit`）会自动迁移
+- 标记内部改的内容下次部署会被覆盖，自己的指令请写在标记之外
+- 你在标记之外加的 `server` 行（同一 upstream 内或其他 upstream 块）dockworker 永远不改写、不删除，它们就是常驻后端；只有标记内的 server 列表由工具托管
+
 ## HTTP API
 
 监听 `127.0.0.1:9000`（默认）。设置了 `auth_token` 时需带 `Authorization: Bearer <token>` 或 `X-Dockworker-Token`。
