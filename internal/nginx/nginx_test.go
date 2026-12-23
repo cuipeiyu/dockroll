@@ -13,11 +13,11 @@ func TestRenderUpstream(t *testing.T) {
 		{Addr: "127.0.0.1:82", Weight: 1, MaxFails: 2, FailTimeout: 10},
 	}, 16))
 	for _, want := range []string{
-		"upstream dockworker_api_gateway {\n",
-		"    # dockworker:begin servers dockworker_api_gateway\n",
+		"upstream dockroll_api_gateway {\n",
+		"    # dockroll:begin servers dockroll_api_gateway\n",
 		"    server 127.0.0.1:81 weight=9 max_fails=2 fail_timeout=10s;",
 		"    server 127.0.0.1:82 weight=1 max_fails=2 fail_timeout=10s;",
-		"    # dockworker:end servers dockworker_api_gateway\n",
+		"    # dockroll:end servers dockroll_api_gateway\n",
 		"    keepalive 16;",
 	} {
 		if !strings.Contains(out, want) {
@@ -101,7 +101,7 @@ func TestWriteUpstreamRefusesForeignFile(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for file without markers")
 	}
-	if !strings.Contains(err.Error(), "no dockworker markers") {
+	if !strings.Contains(err.Error(), "no dockroll markers") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	got, _ := os.ReadFile(path)
@@ -113,7 +113,7 @@ func TestWriteUpstreamRefusesForeignFile(t *testing.T) {
 func TestWriteUpstreamMigratesLegacyFile(t *testing.T) {
 	m := &Manager{upstreamDir: t.TempDir()}
 	path := m.UpstreamPath("api")
-	legacy := "# managed by dockworker, do not edit\nupstream dockworker_api {\n    server 127.0.0.1:81;\n}\n"
+	legacy := "# managed by dockroll, do not edit\nupstream dockroll_api {\n    server 127.0.0.1:81;\n}\n"
 	if err := os.WriteFile(path, []byte(legacy), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestWriteUpstreamMigratesLegacyFile(t *testing.T) {
 func TestWriteUpstreamMalformedMarkers(t *testing.T) {
 	m := &Manager{upstreamDir: t.TempDir()}
 	path := m.UpstreamPath("api")
-	bad := "upstream dockworker_api {\n    # dockworker:begin servers dockworker_api\n}\n"
+	bad := "upstream dockroll_api {\n    # dockroll:begin servers dockroll_api\n}\n"
 	if err := os.WriteFile(path, []byte(bad), 0o644); err != nil {
 		t.Fatal(err)
 	}

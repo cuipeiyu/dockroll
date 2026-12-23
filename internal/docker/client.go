@@ -1,5 +1,5 @@
 // Package docker is a minimal Docker Engine API client speaking HTTP over the
-// unix socket (or tcp). It only implements what dockworker needs.
+// unix socket (or tcp). It only implements what dockroll needs.
 package docker
 
 import (

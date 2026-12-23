@@ -12,12 +12,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cuipeiyu/dockworker/internal/config"
-	"github.com/cuipeiyu/dockworker/internal/deployer"
-	"github.com/cuipeiyu/dockworker/internal/docker"
-	"github.com/cuipeiyu/dockworker/internal/nginx"
-	"github.com/cuipeiyu/dockworker/internal/server"
-	"github.com/cuipeiyu/dockworker/internal/store"
+	"github.com/cuipeiyu/dockroll/internal/config"
+	"github.com/cuipeiyu/dockroll/internal/deployer"
+	"github.com/cuipeiyu/dockroll/internal/docker"
+	"github.com/cuipeiyu/dockroll/internal/nginx"
+	"github.com/cuipeiyu/dockroll/internal/server"
+	"github.com/cuipeiyu/dockroll/internal/store"
 )
 
 var version = "dev"
@@ -32,7 +32,7 @@ func main() {
 	)
 	flag.Parse()
 	if *showVersion {
-		fmt.Println("dockworker", version)
+		fmt.Println("dockroll", version)
 		return
 	}
 	configSet := false
@@ -118,7 +118,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("dockworker listening", "addr", cfg.Listen, "version", version, "db", cfg.DBPath)
+		logger.Info("dockroll listening", "addr", cfg.Listen, "version", version, "db", cfg.DBPath)
 		errCh <- srv.ListenAndServe()
 	}()
 
@@ -138,6 +138,6 @@ func main() {
 }
 
 func fatalf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "dockworker: "+format+"\n", args...)
+	fmt.Fprintf(os.Stderr, "dockroll: "+format+"\n", args...)
 	os.Exit(1)
 }

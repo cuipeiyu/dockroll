@@ -20,16 +20,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cuipeiyu/dockworker/internal/config"
-	"github.com/cuipeiyu/dockworker/internal/docker"
-	"github.com/cuipeiyu/dockworker/internal/nginx"
-	"github.com/cuipeiyu/dockworker/internal/store"
+	"github.com/cuipeiyu/dockroll/internal/config"
+	"github.com/cuipeiyu/dockroll/internal/docker"
+	"github.com/cuipeiyu/dockroll/internal/nginx"
+	"github.com/cuipeiyu/dockroll/internal/store"
 )
 
 const (
-	LabelService       = "dockworker.service"
-	LabelPort          = "dockworker.port"
-	LabelContainerPort = "dockworker.containerport"
+	LabelService       = "dockroll.service"
+	LabelPort          = "dockroll.port"
+	LabelContainerPort = "dockroll.containerport"
 )
 
 var (
@@ -421,7 +421,7 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 		}
 	}
 
-	cname := fmt.Sprintf("dw-%s-%d", name, time.Now().Unix())
+	cname := fmt.Sprintf("dockroll-%s-%d", name, time.Now().Unix())
 	labels := map[string]string{
 		LabelService:       name,
 		LabelPort:          strconv.Itoa(newPort),

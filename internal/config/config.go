@@ -1,4 +1,4 @@
-// Package config loads dockworker configuration. The config file is optional:
+// Package config loads dockroll configuration. The config file is optional:
 // every field has a sensible default so the daemon can run with zero config.
 package config
 
@@ -61,12 +61,12 @@ type Overrides struct {
 	DockerHost string
 }
 
-const DefaultConfigPath = "/etc/dockworker/config.yaml"
+const DefaultConfigPath = "/etc/dockroll/config.yaml"
 
 func defaults() *Config {
 	return &Config{
 		Listen:     "127.0.0.1:9000",
-		DBPath:     "/var/lib/dockworker/dockworker.db",
+		DBPath:     "/var/lib/dockroll/dockroll.db",
 		DockerHost: "unix:///var/run/docker.sock",
 		PortPool:   "30000-50000",
 		Defaults: Defaults{
@@ -107,7 +107,7 @@ func Load(path string, ov Overrides) (*Config, error) {
 	if v := os.Getenv("DOCKER_HOST"); v != "" && ov.DockerHost == "" {
 		cfg.DockerHost = v
 	}
-	if v := os.Getenv("DOCKWORKER_TOKEN"); v != "" {
+	if v := os.Getenv("DOCKROLL_TOKEN"); v != "" {
 		cfg.AuthToken = v
 	}
 	if ov.Listen != "" {
@@ -129,7 +129,7 @@ func (c *Config) normalize() {
 		c.Listen = "127.0.0.1:9000"
 	}
 	if strings.TrimSpace(c.DBPath) == "" {
-		c.DBPath = "/var/lib/dockworker/dockworker.db"
+		c.DBPath = "/var/lib/dockroll/dockroll.db"
 	}
 	if strings.TrimSpace(c.DockerHost) == "" {
 		c.DockerHost = "unix:///var/run/docker.sock"

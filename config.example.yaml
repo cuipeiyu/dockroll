@@ -1,14 +1,14 @@
-# dockworker example config. Every key is optional; values below are the defaults.
-# Default config path: /etc/dockworker/config.yaml
+# dockroll example config. Every key is optional; values below are the defaults.
+# Default config path: /etc/dockroll/config.yaml
 
 # Listen address (loopback only by default; proxy /internal/deploy to it via nginx)
 listen: 127.0.0.1:9000
 
 # SQLite database file
-db_path: /var/lib/dockworker/dockworker.db
+db_path: /var/lib/dockroll/dockroll.db
 
 # API token. Empty means no auth; set it before exposing /internal/deploy publicly.
-# Clients send it via "Authorization: Bearer <token>" or the X-Dockworker-Token header.
+# Clients send it via "Authorization: Bearer <token>" or the X-Dockroll-Token header.
 auth_token: ""
 
 # Docker daemon address

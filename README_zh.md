@@ -1,11 +1,11 @@
-# dockworker
+# dockroll
 
 [English](README.md) | 简体中文
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
-[![Release](https://img.shields.io/github/v/release/cuipeiyu/dockworker)](https://github.com/cuipeiyu/dockworker/releases)
-[![Go version](https://img.shields.io/github/go-mod/go-version/cuipeiyu/dockworker)](https://github.com/cuipeiyu/dockworker/blob/main/go.mod)
-[![Platform](https://img.shields.io/badge/platform-linux%20%7C%20darwin-lightgrey)](https://github.com/cuipeiyu/dockworker/blob/main/.github/workflows/release.yml)
+[![Release](https://img.shields.io/github/v/release/cuipeiyu/dockroll)](https://github.com/cuipeiyu/dockroll/releases)
+[![Go version](https://img.shields.io/github/go-mod/go-version/cuipeiyu/dockroll)](https://github.com/cuipeiyu/dockroll/blob/main/go.mod)
+[![Platform](https://img.shields.io/badge/platform-linux%20%7C%20darwin-lightgrey)](https://github.com/cuipeiyu/dockroll/blob/main/.github/workflows/release.yml)
 
 单机 Docker 的零停机部署守护进程：拉镜像、起新容器、健康检查、权重灰度、切流、回收旧容器与旧镜像。运行在宿主 systemd 下，直接驱动 Docker，管理 nginx upstream。
 
@@ -26,7 +26,7 @@
 6. 切到仅新容器，`docker stop` 并移除旧容器
 7. 删除不再被使用的旧镜像
 
-状态存 SQLite；容器标签（`dockworker.service`、`dockworker.port`、`dockworker.containerport`）用于重启后与 Docker 实际状态对齐。
+状态存 SQLite；容器标签（`dockroll.service`、`dockroll.port`、`dockroll.containerport`）用于重启后与 Docker 实际状态对齐。
 
 > 长连接（WebSocket、SSE）：重载不断开已有连接，权重只影响新连接。旧连接在停止时由应用自行优雅关闭（如发 WebSocket close 帧）让客户端重连到新容器；`stop_timeout` 是硬上限。
 
@@ -34,25 +34,25 @@
 
 ```bash
 # 新装/升级
-curl -fsSL https://raw.githubusercontent.com/cuipeiyu/dockworker/main/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/cuipeiyu/dockroll/main/install.sh | sudo sh
 ```
 
-- 识别系统/架构，下载对应 release 资产（`dockworker-<linux|darwin>-<amd64|arm64>`），校验 `SHA256SUMS`
-- 安装 `/usr/local/bin/dockworker`、配置模板（不存在才写）、`/var/lib/dockworker` 与 `dockworker.service`（Linux/systemd）；**不启动、不 enable**
+- 识别系统/架构，下载对应 release 资产（`dockroll-<linux|darwin>-<amd64|arm64>`），校验 `SHA256SUMS`
+- 安装 `/usr/local/bin/dockroll`、配置模板（不存在才写）、`/var/lib/dockroll` 与 `dockroll.service`（Linux/systemd）；**不启动、不 enable**
 - 宿主有 nginx 且含 `conf.d` 时自动配置 upstream include，否则打印需手动添加的行
 - 重跑即升级：运行中的服务经终端确认后停止，升级完恢复运行；未运行的保持停止；自启状态不变
 - `--uninstall` 停用并移除 unit 与二进制（保留配置与数据）
 - macOS：只安装二进制
 
-输出语言随 locale（`DOCKWORKER_LANG=en|zh` 可覆盖）。脚本需要 root（写 `/usr/local/bin`、`/etc`、unit 并重载 nginx），统一用 `| sudo sh`；本地文件方式执行会自动通过 sudo 提权。
+输出语言随 locale（`DOCKROLL_LANG=en|zh` 可覆盖）。脚本需要 root（写 `/usr/local/bin`、`/etc`、unit 并重载 nginx），统一用 `| sudo sh`；本地文件方式执行会自动通过 sudo 提权。
 
 其他选项（`sh -s --`）：
 
 ```bash
 # 卸载（保留配置与数据）
-curl -fsSL https://raw.githubusercontent.com/cuipeiyu/dockworker/main/install.sh | sudo sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/cuipeiyu/dockroll/main/install.sh | sudo sh -s -- --uninstall
 # 仓库内调试（本地二进制）
-sudo ./install.sh --local ./dist/dockworker-linux-amd64
+sudo ./install.sh --local ./dist/dockroll-linux-amd64
 ```
 
 ### nginx 接入
@@ -67,7 +67,7 @@ sudo ./install.sh --local ./dist/dockworker-linux-amd64
 
    ```nginx
    location / {
-       proxy_pass http://dockworker_api;
+       proxy_pass http://dockroll_api;
        proxy_http_version 1.1;
        proxy_set_header Host $host;
        proxy_set_header Upgrade $http_upgrade;
@@ -86,25 +86,25 @@ sudo ./install.sh --local ./dist/dockworker-linux-amd64
 
 ### upstream 文件归属
 
-每个服务一份 `<upstream_dir>/<service>.conf`。dockworker 只管两条标记之间的 `server` 行，其余内容逐字节保留（类似 `USER CODE BEGIN/END`）：
+每个服务一份 `<upstream_dir>/<service>.conf`。dockroll 只管两条标记之间的 `server` 行，其余内容逐字节保留（类似 `USER CODE BEGIN/END`）：
 
 ```nginx
-upstream dockworker_api {
-    # dockworker:begin servers dockworker_api
+upstream dockroll_api {
+    # dockroll:begin servers dockroll_api
     server 127.0.0.1:30001 weight=9 max_fails=2 fail_timeout=10s;
     server 127.0.0.1:30002 weight=1 max_fails=2 fail_timeout=10s;
-    # dockworker:end servers dockworker_api
+    # dockroll:end servers dockroll_api
     keepalive 16;
 }
 ```
 
 - 文件不存在：一次性创建 `upstream` 骨架并带标记，之后只重写标记内的 `server` 行
 - 已有文件但没有标记：部署报错，文件不动
-- 标记外自己加的 `server` 行不归 dockworker 管，不会被改写或删除
+- 标记外自己加的 `server` 行不归 dockroll 管，不会被改写或删除
 
 ## HTTP API
 
-默认监听 `127.0.0.1:9000`。设置 `auth_token` 后需带 `Authorization: Bearer <token>` 或 `X-Dockworker-Token`。
+默认监听 `127.0.0.1:9000`。设置 `auth_token` 后需带 `Authorization: Bearer <token>` 或 `X-Dockroll-Token`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -124,12 +124,12 @@ curl -s http://127.0.0.1:9000/internal/services
 
 ## 配置
 
-配置文件可选（`/etc/dockworker/config.yaml`），缺失时用内置默认值。完整注释示例：[config.example.yaml](config.example.yaml)。
+配置文件可选（`/etc/dockroll/config.yaml`），缺失时用内置默认值。完整注释示例：[config.example.yaml](config.example.yaml)。
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
 | `listen` | `127.0.0.1:9000` | HTTP 监听地址 |
-| `db_path` | `/var/lib/dockworker/dockworker.db` | SQLite 文件 |
+| `db_path` | `/var/lib/dockroll/dockroll.db` | SQLite 文件 |
 | `auth_token` | 空 | API 令牌，空则不校验 |
 | `docker_host` | `unix:///var/run/docker.sock` | 也可用 `DOCKER_HOST` 环境变量 |
 | `port_pool` | `30000-50000` | 宿主机端口池（仅 host 端口方案）；每次部署随机取空闲端口，支持区间与逗号列表 |
@@ -160,11 +160,11 @@ host 模式重载先试 `systemctl reload nginx`，退回 `nginx -s reload`；�
 
 ## 从源码构建与发布
 
-需要 Go 1.26+。推送 `v*` 标签会触发 `.github/workflows/release.yml`，测试、交叉编译并发布 GitHub Release：`dockworker-{linux,darwin}-{amd64,arm64}` 与 `SHA256SUMS`。
+需要 Go 1.26+。推送 `v*` 标签会触发 `.github/workflows/release.yml`，测试、交叉编译并发布 GitHub Release：`dockroll-{linux,darwin}-{amd64,arm64}` 与 `SHA256SUMS`。
 
 ```bash
-make build      # 本机平台 → dist/dockworker
-make release    # 四个平台 → dist/dockworker-{linux,darwin}-{amd64,arm64} + SHA256SUMS
+make build      # 本机平台 → dist/dockroll
+make release    # 四个平台 → dist/dockroll-{linux,darwin}-{amd64,arm64} + SHA256SUMS
 make test
 ```
 
@@ -173,7 +173,7 @@ make test
 ## 限制
 
 - 仅支持 Linux（systemd 建议用于开机自启）
-- 一个 nginx 实例对应一个 dockworker；nginx 需能访问上述两种地址方案之一
+- 一个 nginx 实例对应一个 dockroll；nginx 需能访问上述两种地址方案之一
 - 需要 root，或可访问 `docker.sock`、可执行 nginx 命令的权限
 - 单实例（SQLite 单写者）；不支持多节点
 

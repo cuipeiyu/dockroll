@@ -1,4 +1,4 @@
-// Package server exposes the dockworker HTTP API.
+// Package server exposes the dockroll HTTP API.
 package server
 
 import (
@@ -10,9 +10,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/cuipeiyu/dockworker/internal/config"
-	"github.com/cuipeiyu/dockworker/internal/deployer"
-	"github.com/cuipeiyu/dockworker/internal/store"
+	"github.com/cuipeiyu/dockroll/internal/config"
+	"github.com/cuipeiyu/dockroll/internal/deployer"
+	"github.com/cuipeiyu/dockroll/internal/store"
 )
 
 type Server struct {
@@ -49,7 +49,7 @@ func (s *Server) authorized(r *http.Request) bool {
 	if want == "" {
 		return true
 	}
-	got := r.Header.Get("X-Dockworker-Token")
+	got := r.Header.Get("X-Dockroll-Token")
 	if got == "" {
 		if a := r.Header.Get("Authorization"); len(a) > 7 && strings.EqualFold(a[:7], "bearer ") {
 			got = strings.TrimSpace(a[7:])

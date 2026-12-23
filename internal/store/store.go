@@ -1,4 +1,4 @@
-// Package store persists dockworker state (services, deployments) in SQLite.
+// Package store persists dockroll state (services, deployments) in SQLite.
 package store
 
 import (
