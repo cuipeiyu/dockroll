@@ -588,3 +588,50 @@ func TestUpgradeActiveQueryFailureDoesNotRestart(t *testing.T) {
 		t.Fatalf("fallback: code=%d out=%q err=%q", code, out, errb)
 	}
 }
+
+func TestNewAPIClientControlURLAndRemoteGuards(t *testing.T) {
+	dir := t.TempDir()
+	cfgWith := func(body string) string {
+		p := filepath.Join(dir, "c.yaml")
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// control_url in config wins over listen.
+	cfg := cfgWith("listen: 127.0.0.1:9123\ncontrol_url: http://127.0.0.1:9555\n")
+	c, err := newAPIClient(cfg, "", "")
+	if err != nil || c.base != "http://127.0.0.1:9555" {
+		t.Fatalf("control_url: base=%q err=%v", c.base, err)
+	}
+
+	// Remote https endpoint needs a token.
+	cfg = cfgWith("control_url: https://deploy.example.com:9000\n")
+	if _, err := newAPIClient(cfg, "", ""); err == nil || !strings.Contains(err.Error(), "no token") {
+		t.Fatalf("https without token: %v", err)
+	}
+	c, err = newAPIClient(cfg, "", "tok")
+	if err != nil || c.base != "https://deploy.example.com:9000" || c.token != "tok" {
+		t.Fatalf("https with token: base=%q token=%q err=%v", c.base, c.token, err)
+	}
+
+	// Plain http to a remote host is refused unless allow_insecure is set.
+	cfg = cfgWith("control_url: http://10.0.0.5:9000\nauth_token: tok\n")
+	if _, err := newAPIClient(cfg, "", ""); err == nil || !strings.Contains(err.Error(), "refusing plain http") {
+		t.Fatalf("remote http: %v", err)
+	}
+	cfg = cfgWith("control_url: http://10.0.0.5:9000\nauth_token: tok\nallow_insecure: true\n")
+	c, err = newAPIClient(cfg, "", "")
+	if err != nil || c.base != "http://10.0.0.5:9000" {
+		t.Fatalf("allow_insecure: base=%q err=%v", c.base, err)
+	}
+
+	// --url override is validated the same way.
+	if _, err := newAPIClient(cfgWith(""), "http://10.0.0.5:9000", ""); err == nil || !strings.Contains(err.Error(), "no token") {
+		t.Fatalf("remote --url without token: %v", err)
+	}
+	if c, err := newAPIClient(cfgWith(""), "https://10.0.0.5:9000", "tok"); err != nil || c.base != "https://10.0.0.5:9000" {
+		t.Fatalf("remote --url with token: %v", err)
+	}
+}

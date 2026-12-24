@@ -4,12 +4,20 @@
 # Listen address (loopback only by default; proxy /internal/deploy to it via nginx)
 listen: 127.0.0.1:9000
 
+# Control endpoint the CLI connects to. Unset -> derived from listen on loopback
+# (http://127.0.0.1:9000 with the default listen). Pointing it at another host
+# enables remote management: a non-loopback URL requires auth_token, and plain
+# http:// additionally requires allow_insecure: true (prefer https:// or SSH).
+control_url: http://127.0.0.1:9000
+allow_insecure: false
+
+# API token. Empty is fine on loopback only: a non-loopback listen address or
+# control_url is refused without it. Clients send it via "Authorization: Bearer
+# <token>" or the X-Dockroll-Token header; DOCKROLL_TOKEN overrides it.
+auth_token: ""
+
 # SQLite database file; its directory also stores compose/ and slots/
 db_path: /var/lib/dockroll/dockroll.db
-
-# API token. Empty means no auth; set it before exposing /internal/deploy publicly.
-# Clients send it via "Authorization: Bearer <token>" or the X-Dockroll-Token header.
-auth_token: ""
 
 # Docker daemon address
 docker_host: unix:///var/run/docker.sock

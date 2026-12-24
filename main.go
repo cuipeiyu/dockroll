@@ -101,6 +101,13 @@ func runServe(args []string) {
 	if err != nil {
 		fatalf("load config: %v", err)
 	}
+	if err := cfg.ValidateServer(); err != nil {
+		fatalf("%v", err)
+	}
+	if !cfg.ListenIsLoopback() {
+		logger.Warn("listening on a non-loopback address over plain HTTP; terminate TLS in front of it or use an SSH tunnel",
+			"listen", cfg.Listen)
+	}
 
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {

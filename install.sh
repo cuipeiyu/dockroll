@@ -328,8 +328,10 @@ if [ ! -f "$CONFIG_FILE" ]; then
 	cat >"$CONFIG_FILE" <<'YAML'
 # dockroll config. Every key is optional; the values below are the defaults.
 # listen: 127.0.0.1:9000
+# control_url: http://127.0.0.1:9000   # CLI endpoint; remote needs auth_token + https
+# allow_insecure: false               # permit plain http to a non-loopback control_url
 # db_path: /var/lib/dockroll/dockroll.db
-# auth_token: ""            # set this before exposing /internal/deploy publicly via nginx
+# auth_token: ""            # required for remote listen/control_url; empty is loopback-only
 # docker_host: unix:///var/run/docker.sock
 # port_pool: "30000-50000"  # host-port scheme; random free port picked per deploy
 # nginx:

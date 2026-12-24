@@ -104,7 +104,7 @@ upstream dockroll_api {
 
 ## CLI
 
-The same `dockroll` binary carries the management commands. They talk to the local daemon over HTTP (address and token come from `--config`, overridable with `--url` / `--token`; `DOCKROLL_TOKEN` works too), so they need no Docker access. Flags may appear before or after the service name.
+The same `dockroll` binary carries the management commands. They talk to the daemon over HTTP: the endpoint comes from `control_url` in the config (default `http://127.0.0.1:9000`; unset derives it from `listen`), and the token from `auth_token`; `--url` / `--token` and `DOCKROLL_URL` / `DOCKROLL_TOKEN` override both. Flags may appear before or after the service name. Remote targets (anything not loopback) must carry a token and use `https://`; plain `http://` is refused unless `allow_insecure: true` is set. The daemon applies the same rule: a non-loopback `listen` without `auth_token` refuses to start.
 
 ```bash
 # First deploy: send the compose file (or --compose - for stdin); later deploys only need --image
@@ -130,7 +130,7 @@ dockroll version
 
 ## Deploy API
 
-Listens on `127.0.0.1:9000` by default. With `auth_token` set, requests need `Authorization: Bearer <token>` or `X-Dockroll-Token`.
+Listens on `127.0.0.1:9000` by default. With `auth_token` set, requests need `Authorization: Bearer <token>` or `X-Dockroll-Token`; a non-loopback listen address without a token refuses to start.
 
 | Method | Path | Description |
 |---|---|---|
@@ -200,9 +200,11 @@ The config file is optional (`/etc/dockroll/config.yaml`); built-in defaults app
 
 | Key | Default | Description |
 |---|---|---|
-| `listen` | `127.0.0.1:9000` | HTTP listen address |
+| `listen` | `127.0.0.1:9000` | HTTP listen address; non-loopback requires `auth_token` |
+| `control_url` | `http://127.0.0.1:9000` | Endpoint the CLI connects to; unset derives it from `listen` on loopback. Non-loopback targets need a token and `https://` (or `allow_insecure: true`). `DOCKROLL_URL` env var works too |
+| `allow_insecure` | `false` | Allow plain `http://` to a non-loopback `control_url` (token still required) |
 | `db_path` | `/var/lib/dockroll/dockroll.db` | SQLite file; its directory also stores `compose/` and `slots/` |
-| `auth_token` | empty | API token; empty disables auth |
+| `auth_token` | empty | API token (empty only allowed on loopback); `DOCKROLL_TOKEN` env var works too |
 | `docker_host` | `unix:///var/run/docker.sock` | `DOCKER_HOST` env var works too |
 | `port_pool` | `30000-50000` | Host port pool (host-port scheme); a random free port is picked per deploy |
 | `nginx.mode` | `auto` | `auto` detect; or force `host` / `docker` |

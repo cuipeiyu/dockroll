@@ -4,6 +4,8 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -12,14 +14,16 @@ import (
 )
 
 type Config struct {
-	Listen     string             `yaml:"listen"`
-	DBPath     string             `yaml:"db_path"`
-	AuthToken  string             `yaml:"auth_token"`
-	DockerHost string             `yaml:"docker_host"`
-	PortPool   string             `yaml:"port_pool"`
-	Defaults   Defaults           `yaml:"defaults"`
-	Nginx      Nginx              `yaml:"nginx"`
-	Services   map[string]Service `yaml:"services"`
+	Listen        string             `yaml:"listen"`
+	ControlURL    string             `yaml:"control_url"`
+	AllowInsecure bool               `yaml:"allow_insecure"`
+	DBPath        string             `yaml:"db_path"`
+	AuthToken     string             `yaml:"auth_token"`
+	DockerHost    string             `yaml:"docker_host"`
+	PortPool      string             `yaml:"port_pool"`
+	Defaults      Defaults           `yaml:"defaults"`
+	Nginx         Nginx              `yaml:"nginx"`
+	Services      map[string]Service `yaml:"services"`
 }
 
 type Defaults struct {
@@ -108,6 +112,9 @@ func Load(path string, ov Overrides) (*Config, error) {
 	if v := os.Getenv("DOCKROLL_TOKEN"); v != "" {
 		cfg.AuthToken = v
 	}
+	if v := os.Getenv("DOCKROLL_URL"); v != "" {
+		cfg.ControlURL = v
+	}
 	if ov.Listen != "" {
 		cfg.Listen = ov.Listen
 	}
@@ -125,6 +132,14 @@ func Load(path string, ov Overrides) (*Config, error) {
 func (c *Config) normalize() {
 	if strings.TrimSpace(c.Listen) == "" {
 		c.Listen = "127.0.0.1:9000"
+	}
+	c.ControlURL = strings.TrimSpace(c.ControlURL)
+	if c.ControlURL == "" {
+		// Default to the daemon's loopback address so a custom listen port
+		// keeps working for local CLI use without also editing control_url.
+		c.ControlURL = "http://" + LoopbackAddr(c.Listen)
+	} else if !strings.Contains(c.ControlURL, "://") {
+		c.ControlURL = "http://" + c.ControlURL
 	}
 	if strings.TrimSpace(c.DBPath) == "" {
 		c.DBPath = "/var/lib/dockroll/dockroll.db"
@@ -210,4 +225,83 @@ func ParsePortPool(spec string) ([]int, error) {
 		return nil, fmt.Errorf("empty port pool %q", spec)
 	}
 	return ports, nil
+}
+
+// LoopbackAddr rewrites a listen address into one reachable from this host.
+func LoopbackAddr(listen string) string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listen))
+	if err != nil {
+		return strings.TrimSpace(listen)
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
+}
+
+// IsLoopbackHost reports whether host is a local address (loopback IP or
+// localhost). An empty host means "all interfaces", which is not loopback.
+func IsLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	h = strings.Trim(h, "[]")
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// ListenIsLoopback reports whether the daemon listen address only accepts
+// local connections.
+func (c *Config) ListenIsLoopback() bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(c.Listen))
+	if err != nil {
+		return false
+	}
+	return IsLoopbackHost(host)
+}
+
+// ValidateServer enforces the daemon-side rule: a non-loopback listen address
+// requires an API token, so an accidentally public daemon is never unauthenticated.
+func (c *Config) ValidateServer() error {
+	if _, _, err := net.SplitHostPort(strings.TrimSpace(c.Listen)); err != nil {
+		return fmt.Errorf("invalid listen address %q: %v", c.Listen, err)
+	}
+	if c.ListenIsLoopback() {
+		return nil
+	}
+	if strings.TrimSpace(c.AuthToken) == "" {
+		return fmt.Errorf("listen %s is not loopback but auth_token is empty; "+
+			"set auth_token in the config (or DOCKROLL_TOKEN), e.g. openssl rand -hex 24", c.Listen)
+	}
+	return nil
+}
+
+// ValidateControlURL enforces the client-side rule for the control endpoint:
+// non-loopback targets must carry a token and must use https unless
+// allow_insecure is explicitly set.
+func ValidateControlURL(base, token string, allowInsecure bool) error {
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid control URL %q: need http(s)://host:port", base)
+	}
+	switch u.Scheme {
+	case "http", "https":
+	default:
+		return fmt.Errorf("invalid control URL %q: unsupported scheme %q (need http or https)", base, u.Scheme)
+	}
+	if IsLoopbackHost(u.Hostname()) {
+		return nil
+	}
+	if strings.TrimSpace(token) == "" {
+		return fmt.Errorf("control URL %s is not loopback and no token is set: "+
+			"pass --token, set auth_token in the config, or set DOCKROLL_TOKEN", base)
+	}
+	if u.Scheme != "https" && !allowInsecure {
+		return fmt.Errorf("refusing plain http:// to non-loopback host %s (the token would be sent in clear): "+
+			"use https:// or an SSH tunnel, or set allow_insecure: true in the config", u.Hostname())
+	}
+	return nil
 }

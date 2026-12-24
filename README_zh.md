@@ -104,7 +104,7 @@ upstream dockroll_api {
 
 ## CLI
 
-同一个 `dockroll` 二进制自带管理子命令。它们通过 HTTP 访问本机守护进程（地址与 token 取自 `--config`，可用 `--url` / `--token` 覆盖，`DOCKROLL_TOKEN` 也生效），不需要 Docker 权限。参数可以写在服务名前后任意位置。
+同一个 `dockroll` 二进制自带管理子命令。它们通过 HTTP 访问守护进程：地址取自配置 `control_url`（默认 `http://127.0.0.1:9000`；未设置时由 `listen` 推导到回环地址），token 取自 `auth_token`；`--url` / `--token` 与 `DOCKROLL_URL` / `DOCKROLL_TOKEN` 可覆盖两者。参数可以写在服务名前后任意位置。非回环目标必须带 token 且使用 `https://`，明文 `http://` 默认拒绝（除非设置 `allow_insecure: true`）。守护进程侧规则相同：`listen` 非回环却没有 `auth_token` 时拒绝启动。
 
 ```bash
 # 首次部署：传 compose 文件（--compose - 从 stdin 读）；后续部署只需 --image
@@ -130,7 +130,7 @@ dockroll version
 
 ## 部署 API
 
-默认监听 `127.0.0.1:9000`。设置 `auth_token` 后需带 `Authorization: Bearer <token>` 或 `X-Dockroll-Token`。
+默认监听 `127.0.0.1:9000`。设置 `auth_token` 后需带 `Authorization: Bearer <token>` 或 `X-Dockroll-Token`；`listen` 为非回环地址且没有 token 时守护进程拒绝启动。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -200,9 +200,11 @@ curl -s http://127.0.0.1:9000/internal/services
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| `listen` | `127.0.0.1:9000` | HTTP 监听地址 |
+| `listen` | `127.0.0.1:9000` | HTTP 监听地址；非回环必须设置 `auth_token` |
+| `control_url` | `http://127.0.0.1:9000` | CLI 连接的地址；未设置时由 `listen` 推导到回环地址。非回环目标必须带 token 且用 `https://`（或 `allow_insecure: true`）。也可用 `DOCKROLL_URL` 环境变量 |
+| `allow_insecure` | `false` | 允许 CLI 以明文 `http://` 连接非回环 `control_url`（仍需 token） |
 | `db_path` | `/var/lib/dockroll/dockroll.db` | SQLite 文件；其所在目录同时存放 `compose/` 与 `slots/` |
-| `auth_token` | 空 | API 令牌，空则不校验 |
+| `auth_token` | 空 | API 令牌（仅回环允许为空）；也可用 `DOCKROLL_TOKEN` 环境变量 |
 | `docker_host` | `unix:///var/run/docker.sock` | 也可用 `DOCKER_HOST` 环境变量 |
 | `port_pool` | `30000-50000` | 宿主机端口池（仅 host 端口方案）；每次部署随机取空闲端口 |
 | `nginx.mode` | `auto` | `auto` 自动探测；或强制 `host` / `docker` |

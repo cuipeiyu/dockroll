@@ -11,7 +11,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -43,8 +42,9 @@ Usage:
 
 Common flags (deploy/services/status/job/logs):
   --config <path>   config file (default /etc/dockroll/config.yaml); resolves the daemon URL and token
-  --url <url>       daemon base URL (default: http://<listen> from config)
-  --token <token>   API token (default: auth_token from config or DOCKROLL_TOKEN)
+  --url <url>       daemon base URL (default: control_url from config, else http://<listen>)
+  --token <token>   API token (default: auth_token from config or DOCKROLL_TOKEN);
+                    required when the URL points at a non-loopback host
   --json            print raw JSON instead of a table (deploy/services/status/job)
 
 Deploy flags:
@@ -116,7 +116,10 @@ func newAPIClient(cfgPath, rawURL, rawToken string) (*apiClient, error) {
 	}
 	base := strings.TrimSpace(rawURL)
 	if base == "" {
-		base = "http://" + dialAddr(cfg.Listen)
+		base = strings.TrimSpace(cfg.ControlURL)
+	}
+	if base == "" {
+		base = "http://" + config.LoopbackAddr(cfg.Listen)
 	} else if !strings.Contains(base, "://") {
 		base = "http://" + base
 	}
@@ -125,20 +128,14 @@ func newAPIClient(cfgPath, rawURL, rawToken string) (*apiClient, error) {
 	if token == "" {
 		token = cfg.AuthToken
 	}
+	if err := config.ValidateControlURL(base, token, cfg.AllowInsecure); err != nil {
+		return nil, err
+	}
 	return &apiClient{base: base, token: token, hc: &http.Client{Timeout: 30 * time.Second}}, nil
 }
 
 // dialAddr turns a listen address into one the CLI can dial on this host.
-func dialAddr(listen string) string {
-	host, port, err := net.SplitHostPort(strings.TrimSpace(listen))
-	if err != nil {
-		return listen
-	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		host = "127.0.0.1"
-	}
-	return net.JoinHostPort(host, port)
-}
+func dialAddr(listen string) string { return config.LoopbackAddr(listen) }
 
 func (c *apiClient) do(method, path string, body []byte, contentType string) (int, []byte, error) {
 	var rd io.Reader
