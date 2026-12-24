@@ -252,9 +252,9 @@ Builds are static pure-Go (`CGO_ENABLED=0`, `-trimpath`, `-tags netgo,osusergo`,
 
 ## A note
 
-Built by wishing at an AI, one requirement at a time — with plenty of “no, not like that” and a few arguments about nginx along the way.
+Built by making wishes to DeepSeek, one requirement at a time — with plenty of “no, not like that” and a few arguments about nginx along the way.
 
-Made with ❤️ from Hangzhou, China 🇨🇳.
+Made with ❤️ and DeepSeek from Hangzhou, China 🇨🇳.
 
 ## License
 
