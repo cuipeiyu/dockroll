@@ -3,7 +3,9 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,12 +14,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/cuipeiyu/dockroll/internal/config"
+	"github.com/cuipeiyu/dockroll/internal/upgrader"
 )
 
 // pollInterval is the job polling interval for `deploy --wait`.
@@ -33,6 +37,7 @@ Usage:
   dockroll status <name> [flags]      show one service
   dockroll job <job-id> [flags]       show deployment progress
   dockroll logs <name> [flags]        show logs of the current slot
+  dockroll upgrade [flags]            replace the binary with the latest release, then offer to restart
   dockroll version                    print the version
   dockroll help                       show this help
 
@@ -53,6 +58,10 @@ Logs flags:
   --full             show the full operation log (dockroll.log) instead of deploy.log
   -n <lines>         print the last N lines (default 50, 0 for everything)
   -f                 follow the log as it grows
+
+Upgrade flags:
+  --config <path>    config file used to locate the daemon for the post-restart health check
+  --url <url>        daemon base URL override for the health check
 `
 
 // Run executes a management subcommand and returns the process exit code.
@@ -78,6 +87,8 @@ func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Write
 		return cmdJob(args[1:], stdout, stderr)
 	case "logs":
 		return cmdLogs(args[1:], stdout, stderr)
+	case "upgrade":
+		return cmdUpgrade(args[1:], version, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "dockroll: unknown command %q\n\n", args[0])
 		Usage(stderr)
@@ -299,6 +310,30 @@ func (c *apiClient) services() ([]serviceInfo, []byte, error) {
 		return nil, nil, fmt.Errorf("decode services: %w", err)
 	}
 	return list.Services, body, nil
+}
+
+// errEndpointUnsupported means the daemon predates GET /internal/active.
+var errEndpointUnsupported = errors.New("daemon does not expose /internal/active")
+
+// active returns deployments that are queued or running.
+func (c *apiClient) active() ([]jobInfo, error) {
+	status, body, err := c.do(http.MethodGet, "/internal/active", nil, "")
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusNotFound {
+		return nil, errEndpointUnsupported
+	}
+	if status != http.StatusOK {
+		return nil, apiError(status, body)
+	}
+	var list struct {
+		Active []jobInfo `json:"active"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, fmt.Errorf("decode active deployments: %w", err)
+	}
+	return list.Active, nil
 }
 
 func (c *apiClient) job(id string) (*jobInfo, []byte, error) {
@@ -748,5 +783,201 @@ func followFile(path string, stdout, stderr io.Writer) int {
 			offset += n
 		}
 		_ = f.Close()
+	}
+}
+
+// --- upgrade -----------------------------------------------------------------
+
+// Hooks kept as variables so tests can exercise the restart flow without
+// systemd, a TTY, or network access.
+var (
+	upgradeBinaryPath = upgrader.DefaultBinaryPath
+	upgradeRun        = upgrader.Run
+	upgradeActive     = systemdServiceActive
+	upgradeActiveJobs = func(c *apiClient) ([]jobInfo, error) { return c.active() }
+	upgradePrompt     = promptTTY
+	upgradeRestart    = restartSystemdService
+	upgradeWait       = waitServiceVersion
+)
+
+const serviceUnit = "dockroll"
+
+func cmdUpgrade(args []string, version string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("dockroll upgrade", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", config.DefaultConfigPath, "config file path")
+	rawURL := fs.String("url", "", "daemon base URL for the health check")
+	target := fs.String("version", "", "release tag to install (default latest)")
+
+	pos, help, err := parseFlags(fs, args)
+	if help {
+		return 0
+	}
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	if len(pos) != 0 {
+		return fail(stderr, "usage: dockroll upgrade [--version <tag>]")
+	}
+
+	binPath := upgradeBinaryPath
+	dir := filepath.Dir(binPath)
+	if err := probeWritableDir(dir); err != nil {
+		return fail(stderr, "cannot write %s: %v (run with sudo: sudo dockroll upgrade)", dir, err)
+	}
+	client, err := newAPIClient(*cfgPath, *rawURL, "")
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+
+	res, err := upgradeRun(context.Background(), upgrader.Options{
+		CurrentVersion: version,
+		Tag:            *target,
+		BinaryPath:     binPath,
+	})
+	if err != nil {
+		return fail(stderr, "upgrade failed: %v", err)
+	}
+	if !res.Updated {
+		fmt.Fprintf(stdout, "already up to date (%s)\n", res.NewVersion)
+		return 0
+	}
+	fmt.Fprintf(stdout, "upgraded %s -> %s (%s)\n", res.OldVersion, res.NewVersion, res.Path)
+
+	if !upgradeActive() {
+		if _, lerr := exec.LookPath("systemctl"); lerr == nil {
+			fmt.Fprintln(stdout, "dockroll service is not active; start it with: systemctl start dockroll")
+		} else {
+			fmt.Fprintln(stdout, "no systemd here; restart the daemon manually if it is running")
+		}
+		return 0
+	}
+	jobs, aerr := upgradeActiveJobs(client)
+	if aerr != nil && !errors.Is(aerr, errEndpointUnsupported) {
+		return fail(stderr, "cannot query active deployments: %v (not restarting automatically; run: systemctl restart dockroll)", aerr)
+	}
+	if len(jobs) > 0 {
+		if err := upgrader.MarkRestartPending(binPath); err != nil {
+			return fail(stderr, "binary upgraded to %s, but writing the restart marker failed: %v (run: systemctl restart dockroll)", res.NewVersion, err)
+		}
+		fmt.Fprintln(stdout, "deployment(s) still running; the upgrade will be applied automatically:")
+		for _, j := range jobs {
+			fmt.Fprintf(stdout, "  job %s service=%s step=%s\n", dash(j.ID), dash(j.Service), dash(j.Step))
+		}
+		fmt.Fprintln(stdout, "dockroll will stop accepting new deployments, restart after they finish and run the new binary")
+		return 0
+	}
+	if errors.Is(aerr, errEndpointUnsupported) {
+		fmt.Fprintln(stderr, "note: running daemon does not expose active deployments; cannot defer restart")
+	}
+
+	yes, ok := upgradePrompt("Restart dockroll now? This interrupts any deployment in progress.")
+	if !ok {
+		fmt.Fprintln(stdout, "no terminal for confirmation; restart manually: systemctl restart dockroll")
+		return 0
+	}
+	if !yes {
+		fmt.Fprintln(stdout, "not restarted; apply the upgrade with: systemctl restart dockroll")
+		return 0
+	}
+	if err := upgradeRestart(); err != nil {
+		return fail(stderr, "binary upgraded to %s, but restarting dockroll failed: %v (check: journalctl -u dockroll)", res.NewVersion, err)
+	}
+	if err := upgradeWait(context.Background(), client.base, res.NewVersion, 15*time.Second); err != nil {
+		return fail(stderr, "service restarted, but %v (check: journalctl -u dockroll)", err)
+	}
+	fmt.Fprintf(stdout, "service restarted; running %s\n", res.NewVersion)
+	return 0
+}
+
+// probeWritableDir fails early (before downloading) when the target directory
+// cannot be written, e.g. running without root.
+func probeWritableDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".dockroll-upgrade-test-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return nil
+}
+
+func systemdServiceActive() bool {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return false
+	}
+	return exec.Command("systemctl", "is-active", "--quiet", serviceUnit).Run() == nil
+}
+
+func restartSystemdService() error {
+	out, err := exec.Command("systemctl", "restart", serviceUnit).CombinedOutput()
+	if err != nil {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return fmt.Errorf("%v: %s", err, msg)
+		}
+		return err
+	}
+	return nil
+}
+
+// promptTTY asks a yes/no question on /dev/tty; ok is false when no terminal
+// is available (piped/unsupervised runs).
+func promptTTY(question string) (yes, ok bool) {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return false, false
+	}
+	defer tty.Close()
+	fmt.Fprintf(tty, "%s [y/N] ", question)
+	line, err := bufio.NewReader(tty).ReadString('\n')
+	if err != nil {
+		return false, true
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true, true
+	}
+	return false, true
+}
+
+// waitServiceVersion polls /healthz until the daemon reports the new version.
+func waitServiceVersion(ctx context.Context, base, want string, timeout time.Duration) error {
+	base = strings.TrimRight(base, "/")
+	deadline := time.Now().Add(timeout)
+	hc := &http.Client{Timeout: time.Second}
+	last := "no response"
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/healthz", nil)
+		if err == nil {
+			resp, derr := hc.Do(req)
+			if derr == nil {
+				data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+				_ = resp.Body.Close()
+				var body struct {
+					Status  string `json:"status"`
+					Version string `json:"version"`
+				}
+				if resp.StatusCode == http.StatusOK && json.Unmarshal(data, &body) == nil && body.Status == "ok" {
+					if body.Version == want {
+						return nil
+					}
+					last = fmt.Sprintf("version %q", body.Version)
+				} else {
+					last = fmt.Sprintf("HTTP %d", resp.StatusCode)
+				}
+			} else {
+				last = derr.Error()
+			}
+		} else {
+			last = err.Error()
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("health check did not report version %s within %s (last: %s)", want, timeout, last)
+		}
+		time.Sleep(300 * time.Millisecond)
 	}
 }

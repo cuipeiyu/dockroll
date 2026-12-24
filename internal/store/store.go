@@ -270,3 +270,22 @@ func (s *Store) MarkInterruptedDeployments() error {
 		"interrupted by daemon restart", now())
 	return err
 }
+
+// ListActiveDeployments returns jobs that are queued or running.
+func (s *Store) ListActiveDeployments() ([]Deployment, error) {
+	rows, err := s.db.Query(`SELECT id, service, image, status, step, error, created_at, finished_at
+		FROM deployments WHERE status IN ('queued','running') ORDER BY created_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Deployment{}
+	for rows.Next() {
+		var d Deployment
+		if err := rows.Scan(&d.ID, &d.Service, &d.Image, &d.Status, &d.Step, &d.Error, &d.CreatedAt, &d.FinishedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}

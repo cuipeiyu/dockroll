@@ -20,18 +20,23 @@ import (
 	"github.com/cuipeiyu/dockroll/internal/nginx"
 	"github.com/cuipeiyu/dockroll/internal/server"
 	"github.com/cuipeiyu/dockroll/internal/store"
+	"github.com/cuipeiyu/dockroll/internal/upgrader"
 )
 
 var version = "dev"
 
 func main() {
+	// Upgrades replace the binary in place and keep no previous copy; clear
+	// a leftover backup if one exists.
+	upgrader.RemoveStalePrev(upgrader.DefaultBinaryPath)
+
 	args := os.Args[1:]
 	if len(args) > 0 {
 		switch args[0] {
 		case "serve":
 			runServe(args[1:])
 			return
-		case "deploy", "services", "status", "job", "logs", "version", "help", "-h", "--help", "-help":
+		case "deploy", "services", "status", "job", "logs", "upgrade", "version", "help", "-h", "--help", "-help":
 			os.Exit(cli.Run(args, version, os.Stdin, os.Stdout, os.Stderr))
 		default:
 			if !strings.HasPrefix(args[0], "-") {
@@ -145,7 +150,7 @@ func runServe(args []string) {
 		fatalf("%v", err)
 	}
 
-	dep, err := deployer.New(cfg, st, dk, ng, logger)
+	dep, err := deployer.New(cfg, st, dk, ng, logger, version)
 	if err != nil {
 		fatalf("init deployer: %v", err)
 	}
@@ -164,14 +169,28 @@ func runServe(args []string) {
 		errCh <- srv.ListenAndServe()
 	}()
 
+	restartCh := make(chan struct{}, 1)
+	go watchRestartMarker(ctx, dep, logger, func() {
+		select {
+		case restartCh <- struct{}{}:
+		default:
+		}
+	})
+
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	select {
-	case sig := <-sigCh:
-		logger.Info("shutting down", "signal", sig.String())
+	shutdown := func() {
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = srv.Shutdown(sctx)
 		cancel()
+	}
+	select {
+	case sig := <-sigCh:
+		logger.Info("shutting down", "signal", sig.String())
+		shutdown()
+	case <-restartCh:
+		logger.Info("shutting down to apply upgrade")
+		shutdown()
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fatalf("http server: %v", err)
@@ -182,4 +201,33 @@ func runServe(args []string) {
 func fatalf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "dockroll: "+format+"\n", args...)
 	os.Exit(1)
+}
+
+// watchRestartMarker waits for the marker written by `dockroll upgrade` when
+// deployments were still running. It stops accepting new deployments (draining)
+// and triggers shutdown once the active ones finish, so systemd starts the new
+// binary. The marker is removed by RemoveStalePrev when the new process boots.
+func watchRestartMarker(ctx context.Context, dep *deployer.Deployer, log *slog.Logger, trigger func()) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	notified := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if !upgrader.RestartPending(upgrader.DefaultBinaryPath) {
+			continue
+		}
+		if dep.DrainIfIdle() {
+			log.Info("restart marker found and no deployment is active; shutting down for upgrade")
+			trigger()
+			return
+		}
+		if !notified {
+			log.Info("restart marker found; waiting for active deployments to finish before shutting down")
+			notified = true
+		}
+	}
 }

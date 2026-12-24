@@ -23,6 +23,7 @@ type jobLog struct {
 	deploy *os.File
 	full   *os.File
 
+	headerLines   []string // emitted first in both logs once bound
 	pendingDeploy []string
 	pendingFull   []string
 }
@@ -30,6 +31,23 @@ type jobLog struct {
 func newJobLog() *jobLog { return &jobLog{} }
 
 func stamp() string { return time.Now().Format("2006-01-02T15:04:05.000Z07:00") }
+
+// header records a line that appears at the top of both logs when they are
+// bound to the slot directory, regardless of when it was recorded.
+func (l *jobLog) header(format string, args ...any) {
+	if l == nil {
+		return
+	}
+	line := stamp() + " " + fmt.Sprintf(format, args...) + "\n"
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.deploy != nil || l.full != nil {
+		l.writeLocked(&l.deploy, &l.pendingDeploy, line)
+		l.writeLocked(&l.full, &l.pendingFull, line)
+		return
+	}
+	l.headerLines = append(l.headerLines, line)
+}
 
 // step records a deployment step in both logs.
 func (l *jobLog) step(format string, args ...any) {
@@ -107,6 +125,11 @@ func (l *jobLog) bind(dir string) error {
 	l.dir = dir
 	l.deploy = df
 	l.full = ff
+	for _, line := range l.headerLines {
+		_, _ = df.WriteString(line)
+		_, _ = ff.WriteString(line)
+	}
+	l.headerLines = nil
 	for _, line := range l.pendingDeploy {
 		_, _ = df.WriteString(line)
 	}

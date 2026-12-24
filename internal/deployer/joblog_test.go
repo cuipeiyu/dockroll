@@ -83,3 +83,32 @@ func TestJobLogNilSafe(t *testing.T) {
 	}
 	opLog(context.Background(), "no-op")
 }
+
+func TestJobLogHeaderAppearsFirst(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "api-30003")
+	jl := newJobLog()
+	jl.step("step: start")
+	jl.header("dockroll: v1.2.3 | job: j1 | service: api")
+	jl.header("image: app:1 | image id: sha256:abc")
+	jl.step("step: done")
+	if err := jl.bind(dir); err != nil {
+		t.Fatal(err)
+	}
+	jl.close()
+
+	for _, name := range []string{deployLogName, opLogName} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		if len(lines) < 4 {
+			t.Fatalf("%s has %d lines:\n%s", name, len(lines), data)
+		}
+		if !strings.Contains(lines[0], "dockroll: v1.2.3") ||
+			!strings.Contains(lines[1], "image id: sha256:abc") ||
+			!strings.Contains(lines[2], "step: start") {
+			t.Fatalf("%s header not first:\n%s", name, data)
+		}
+	}
+}

@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/cuipeiyu/dockroll/main/install.sh |
 - `--uninstall` 停用并移除 unit 与二进制（保留配置与数据）
 - macOS：只安装二进制
 
-输出语言随 locale（`DOCKROLL_LANG=en|zh` 可覆盖）。脚本需要 root（写 `/usr/local/bin`、`/etc`、unit，重载 nginx，并在确认后安装 compose），统一用 `| sudo sh`。
+脚本需要 root（写 `/usr/local/bin`、`/etc`、unit，重载 nginx，并在确认后安装 compose），统一用 `| sudo sh`。
 
 其他选项（`sh -s --`）：
 
@@ -116,12 +116,16 @@ dockroll job <job_id>             # 部署进度
 dockroll logs api                 # 当前 slot 的 deploy.log 最后 50 行
 dockroll logs api --full -n 200   # 完整操作日志（dockroll.log）
 dockroll logs api -f              # 跟随
+dockroll upgrade                  # 用最新 release 替换二进制
 dockroll version
 ```
 
 - `--json`（`deploy` / `services` / `status` / `job`）输出原始 API 响应
 - `--wait` 跟随到部署结束、逐步打印 step；失败或超过 `--wait-timeout`（默认 15m）时退出码为 1
 - `logs` 读的是本机磁盘上的 slot 目录，只能在能访问 `/var/lib/dockroll` 的机器上用；远程请走 SSH
+- `upgrade`（需要 root）下载当前平台的 release 二进制、按 `SHA256SUMS` 校验后原子替换 `/usr/local/bin/dockroll`，不留上一版副本
+  - 有部署进行中：写入空的 `dockroll.prev` 重启标记（不是旧二进制备份）。守护进程随即拒绝新部署（`503`），等活跃任务结束后退出，systemd 用新二进制拉起，新进程启动时删除该标记
+  - 服务空闲：在终端询问是否 `systemctl restart dockroll`；拒绝或无终端则只打印手动命令。每次启动都会清理残留的 `dockroll.prev`
 - 不带子命令（或 `dockroll serve`）仍按原方式启动守护进程
 
 ## 部署 API
@@ -133,6 +137,7 @@ dockroll version
 | POST | `/internal/deploy` | 请求体：`name`（必填）、`image`（覆盖主服务镜像；同一次请求里带了 `compose` 且其中有镜像时可省）、`compose`（标准 compose YAML，按服务落盘，后续部署可省）、`workdir`（可选绝对路径，用于相对路径 / `.env`，默认取落盘 compose 所在目录）。返回 `202` 与 `job_id`；同一服务并发部署返回 `409` |
 | GET | `/internal/jobs/{id}` | 部署进度：`status`、`step`、`error`、时间 |
 | GET | `/internal/services` | 服务及生效配置、当前容器、端点、运行状态 |
+| GET | `/internal/active` | 仍在排队或运行中的部署（`{"active":[...]}`）；`dockroll upgrade` 用它决定是否把重启延后到任务完成 |
 | GET | `/healthz` | 健康检查，返回版本 |
 
 ```bash
@@ -184,6 +189,8 @@ curl -s http://127.0.0.1:9000/internal/services
 | `docker-compose.yml` | 该 slot 渲染后的 compose（slot 回收时删除） |
 | `deploy.log` | 部署日志：步骤、耗时、路由/观察期决策、最终结果 |
 | `dockroll.log` | 程序完整操作日志：compose 命令及完整输出、每次健康探测、upstream 写入、nginx 校验/重载、错误 |
+
+两份日志开头有同一段首部：dockroll 版本、job id、服务名、请求镜像与实际镜像、镜像 ID 与 repo digest、目标端口 / 健康路径 / 观察期 / 权重 / workdir，以及 slot、宿主端口、compose 项目名和目录。
 
 旧 slot 回收后日志保留（之后若有部署复用同一 slot id，日志重新开始）。slot 产生之前就结束的部署（校验/拉取失败或「已是最新」）日志写到 `slots/<name>-job-<job_id>/`。
 

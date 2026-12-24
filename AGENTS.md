@@ -1,0 +1,69 @@
+# AGENTS.md
+
+Guide for coding agents and contributors working on dockroll. Keep changes small, follow the existing boundaries, and do not turn this into a general orchestrator or platform.
+
+## What dockroll is
+
+A single-host, zero-downtime deployer for Docker services described by a standard `docker-compose` file, sitting behind nginx:
+
+- pulls the image, renders a per-slot compose file, brings it up, health-checks it
+- routes traffic with nginx upstream weights (canary window, auto rollback on failure)
+- cuts over, tears down the old slot and prunes old images
+- persists state in SQLite and logs every deployment in the slot directory
+
+Not in scope: Kubernetes/Swarm, multi-node, image builds (`build:` is rejected), UI dashboards, arbitrary `docker run` options.
+
+## Layout
+
+| Path | Responsibility |
+|---|---|
+| `main.go` | Subcommand dispatch (`serve` is the default; flags-only invocation starts the daemon), startup checks, reconcile, HTTP server, restart-marker watcher |
+| `internal/config` | Optional YAML config, defaults, flags > env > file > defaults precedence, `port_pool` parsing |
+| `internal/store` | SQLite (modernc.org/sqlite), schema and additive column migrations (`ensureColumn`), deployments/services persistence |
+| `internal/docker` | Minimal Docker Engine HTTP client over the Unix socket (no moby SDK); inspect/list/exec/logs/pull/remove |
+| `internal/nginx` | Detect host vs container nginx, derive the address scheme, marker-based upstream editing, `nginx -t` + reload |
+| `internal/compose` | Parse/validate the compose file, select primary service, infer target port, render the per-slot compose |
+| `internal/deployer` | Deploy lifecycle, canary/rollback, teardown, reconcile, draining/active job tracking, per-deployment logs (`joblog.go`) |
+| `internal/server` | HTTP API (`/internal/deploy`, `/internal/jobs/{id}`, `/internal/services`, `/internal/active`, `/healthz`) |
+| `internal/cli` | `dockroll deploy|services|status|job|logs|upgrade|version|help`; talks to the daemon over HTTP |
+| `internal/upgrader` | Release asset download + `SHA256SUMS` verification + atomic binary replacement + restart marker helpers |
+| `install.sh` | POSIX sh installer/upgrader (English only); re-running upgrades in place |
+| `.github/workflows/release.yml` | Pushing a `v*` tag runs tests, cross-compiles 4 assets, publishes a GitHub Release + `SHA256SUMS` |
+
+## Invariants (do not break)
+
+1. **Upstream file ownership.** Each service owns `<upstream_dir>/<service>.conf`. Only the `server` lines between `# dockroll:begin servers <upstream>` and `# dockroll:end servers <upstream>` belong to dockroll; everything else (upstream header, `keepalive`, user `server` lines, other blocks) must be preserved byte for byte. Files without markers are refused and left untouched. Writes are atomic (`tmp` + `rename`) and require a successful `nginx -t` before reload; on reload failure restore the previous file. Old whole-file format (`# managed by dockroll, do not edit`) is migrated once.
+2. **Slot directory layout.** Each slot is rendered to `<data_dir>/slots/<name>-<slot>/docker-compose.yml` with top-level `name: dockroll_<name>_<slot>` so `cd` + `docker compose ps|logs|down` works. The same directory holds `deploy.log` (steps/timing/decisions) and `dockroll.log` (full operations). Both logs start with a header block: dockroll version, job, service, requested/effective image, image ID/digest, target port/health path/canary/weights/workdir, slot/host port/project/dir. Retiring a slot removes only `docker-compose.yml` and keeps logs.
+3. **Compose rules.** One file; every service must use `image:` (reject `build:`), reject `network_mode`; only the primary service may declare `ports`; `${VAR}` in ports is rejected. Primary is inferred when single, otherwise requires `x-dockroll.service`. Target port comes from `x-dockroll.port` or the unique container port. Render step: override primary image, move its original host bindings to `expose`, publish only `127.0.0.1:<slot>:<target>`, strip `container_name`, inject `dockroll.*` labels, attach the nginx network when needed.
+4. **Ports.** Host-port scheme picks a free port from `port_pool` (default `"30000-50000"`) starting at a random offset, skipping reserved, Docker-bound and DB-recorded ports and requiring a successful `net.Listen` probe. Container-network scheme uses the container IP and publishes no host port.
+5. **Canary.** During `canary_seconds` (default 120) new:old weights are `weight_new:weight_old` (9:1). Health/container failures roll back (tear down new slot, restore old upstream). `SetServiceCurrent` happens only at cutover. Keep-alive/WebSocket connections are not migrated by nginx reload; document graceful close expectations instead of pretending they are drained.
+6. **Upgrade / restart marker.** `dockroll upgrade` replaces the binary atomically and never stores the previous binary. When deployments are active it writes an empty `<binary>.prev` marker (the path is a marker, not a backup): the daemon rejects new deployments with HTTP 503 (`ErrDraining`), waits for active jobs to finish, exits, systemd restarts the new binary, and startup deletes the marker (`RemoveStalePrev`). When idle it asks on `/dev/tty` before `systemctl restart dockroll`.
+7. **API/CLI contract.** `/internal/services` includes full effective `ServiceView` fields plus `slot` and `slot_dir`. Errors are JSON `{"error": "..."}`. Status codes: `202` accepted deploy, `409` same-service deploy busy, `503` draining, `400` validation. CLI uses `--config` (`listen`, `auth_token`) plus `--url` / `--token` overrides; flags may appear before or after positional arguments.
+8. **install.sh** is POSIX `sh`, English-only (no i18n helpers or locale detection), and must stay pipeable (`curl ... | sudo sh`). Fresh install does not start or enable the service; re-running upgrades while preserving the previous running/enabled state; creates `~root/dockroll -> /var/lib/dockroll/slots` (skips if path exists); checks/installs the docker compose plugin (prompts, `--force` skips confirmations).
+
+## Development
+
+Go 1.26 (`go.mod`). Dependencies are intentionally minimal: `gopkg.in/yaml.v3` and `modernc.org/sqlite`. Do not add frameworks (e.g. viper) for small needs.
+
+```sh
+gofmt -l .                                   # must be empty
+go vet ./...
+go test ./internal/cli ./internal/deployer ./internal/compose ./internal/config \
+       ./internal/docker ./internal/nginx ./internal/store ./internal/upgrader
+make build                                   # host platform -> dist/dockroll
+make release VERSION=v0.1.3                  # linux/darwin x amd64/arm64 + SHA256SUMS (dist/ is ignored)
+dash -n install.sh && sh -n install.sh
+```
+
+- Add focused unit tests for changed packages; use `httptest`/temp dirs instead of live Docker or systemd.
+- Unit tests cover config/compose/nginx/deployer helpers/CLI/upgrader, not a real Linux + Docker + nginx end-to-end run. Do not claim end-to-end verification you have not performed; say what was only unit-tested.
+- `dist/` is gitignored; release binaries are produced by the tag workflow or `make release`.
+- Version is injected via `-ldflags "-X main.version=<tag>"`.
+
+## Conventions
+
+- Keep user-facing docs English-first: `README.md` primary, `README_zh.md` in sync structurally. Code, comments, logs and errors in English.
+- Comments explain what/why only: no internal task IDs, no references to other projects or borrowed implementations.
+- Prefer standard library; keep new config keys optional with safe defaults. Do not silently guess ambiguous nginx/compose inputs — fail with a clear message naming the key to set.
+- Never commit secrets. `auth_token` is read from config/env/flag, not baked into images or docs.
+- Do not create git commits, tags, or pushes unless explicitly asked.

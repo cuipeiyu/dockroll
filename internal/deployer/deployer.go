@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -46,20 +47,28 @@ const (
 var (
 	serviceNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 	imageRefRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$`)
+	// ErrDraining is returned by Deploy while the daemon is waiting for
+	// active deployments to finish before an upgrade restart.
+	ErrDraining = errors.New("dockroll is restarting for an upgrade; retry shortly")
 )
 
 func ValidServiceName(s string) bool { return serviceNameRe.MatchString(s) }
 func ValidImageRef(s string) bool    { return imageRefRe.MatchString(s) }
 
 type Deployer struct {
-	cfg  *config.Config
-	st   *store.Store
-	dk   *docker.Client
-	ng   *nginx.Manager
-	log  *slog.Logger
-	pool []int
+	cfg     *config.Config
+	st      *store.Store
+	dk      *docker.Client
+	ng      *nginx.Manager
+	log     *slog.Logger
+	version string
+	pool    []int
 
 	svcLocks sync.Map // name -> *sync.Mutex
+
+	activeMu sync.Mutex
+	active   int  // deployments queued or running
+	draining bool // reject new deployments (upgrade restart pending)
 
 	allocMu  sync.Mutex
 	reserved map[int]string
@@ -78,7 +87,7 @@ func CheckCompose(ctx context.Context) error {
 	return nil
 }
 
-func New(cfg *config.Config, st *store.Store, dk *docker.Client, ng *nginx.Manager, log *slog.Logger) (*Deployer, error) {
+func New(cfg *config.Config, st *store.Store, dk *docker.Client, ng *nginx.Manager, log *slog.Logger, version string) (*Deployer, error) {
 	pool, err := config.ParsePortPool(cfg.PortPool)
 	if err != nil {
 		return nil, fmt.Errorf("port_pool: %w", err)
@@ -89,6 +98,7 @@ func New(cfg *config.Config, st *store.Store, dk *docker.Client, ng *nginx.Manag
 		dk:       dk,
 		ng:       ng,
 		log:      log,
+		version:  version,
 		pool:     pool,
 		reserved: map[int]string{},
 		httpc:    &http.Client{Timeout: 2 * time.Second},
@@ -556,32 +566,66 @@ func (d *Deployer) Deploy(name, image, composeYAML, workdir string) (jobID strin
 	if !mu.TryLock() {
 		return "", true, nil
 	}
+	// Register the job before touching any state so DrainIfIdle cannot miss it.
+	d.activeMu.Lock()
+	if d.draining {
+		d.activeMu.Unlock()
+		mu.Unlock()
+		return "", false, ErrDraining
+	}
+	d.active++
+	d.activeMu.Unlock()
+	releaseActive := func() {
+		d.activeMu.Lock()
+		d.active--
+		d.activeMu.Unlock()
+	}
+
 	if err := d.st.CreateServiceIfMissing(name); err != nil {
+		releaseActive()
 		mu.Unlock()
 		return "", false, err
 	}
 	if composeYAML != "" {
 		if err := writeFileAtomic(d.sourcePath(name), []byte(composeYAML), 0o644); err != nil {
+			releaseActive()
 			mu.Unlock()
 			return "", false, err
 		}
 	}
 	if workdir != "" {
 		if err := d.st.SetServiceWorkdir(name, workdir); err != nil {
+			releaseActive()
 			mu.Unlock()
 			return "", false, err
 		}
 	}
 	jobID = newJobID()
 	if err := d.st.CreateDeployment(jobID, name, image); err != nil {
+		releaseActive()
 		mu.Unlock()
 		return "", false, err
 	}
 	go func() {
 		defer mu.Unlock()
+		defer releaseActive()
 		d.runDeploy(jobID, name, image)
 	}()
 	return jobID, false, nil
+}
+
+// DrainIfIdle stops accepting new deployments and reports whether none is
+// currently queued or running. Once draining, Deploy returns ErrDraining.
+func (d *Deployer) DrainIfIdle() bool {
+	d.activeMu.Lock()
+	defer d.activeMu.Unlock()
+	d.draining = true
+	return d.active == 0
+}
+
+// ListActiveDeployments returns jobs that are queued or running.
+func (d *Deployer) ListActiveDeployments() ([]store.Deployment, error) {
+	return d.st.ListActiveDeployments()
 }
 
 func (d *Deployer) runDeploy(jobID, name, image string) {
@@ -619,7 +663,12 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 		_ = d.st.FinishDeployment(jobID, "succeeded", step, "")
 	}
 
-	jl.step("job %s service=%s image=%q", jobID, name, image)
+	ver := d.version
+	if ver == "" {
+		ver = "dev"
+	}
+	jl.header("dockroll %s | job %s | service %s", ver, jobID, name)
+	jl.header("requested image: %s", orPlaceholder(image, "(from compose)"))
 	setStep("start")
 	svc, err := d.st.GetService(name)
 	if err != nil {
@@ -650,6 +699,7 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 		return
 	}
 
+	jl.header("image: %s", effectiveImage)
 	projectDir := svc.Workdir
 	if projectDir == "" {
 		projectDir = filepath.Join(d.dataDir, "compose")
@@ -667,7 +717,7 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 	weightOld := d.effWeightOld(svc, xd)
 	stopTimeout := d.effStopTimeout(svc, xd)
 	canarySeconds := d.effCanary(svc, xd)
-	jl.op("settings: target_port=%d health_path=%q canary=%ds weights=%d:%d stop_timeout=%ds project_dir=%s",
+	jl.header("settings: target_port=%d health_path=%q canary=%ds weights=%d:%d stop_timeout=%ds workdir=%s",
 		targetPort, healthPath, canarySeconds, weightNew, weightOld, stopTimeout, projectDir)
 
 	setStep("pull image")
@@ -682,7 +732,10 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 		fail("inspect image", err)
 		return
 	}
-	jl.op("image id=%s", img.ID)
+	jl.header("image id: %s", img.ID)
+	if len(img.RepoDigests) > 0 {
+		jl.header("image digest: %s", strings.Join(img.RepoDigests, ", "))
+	}
 
 	h := sha256.New()
 	_, _ = h.Write(src)
@@ -752,7 +805,11 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 	} else {
 		bound = true
 	}
-	jl.step("slot=%s port=%d project=%s slot_dir=%s", slotID, newPort, project, slotDir)
+	hostPortText := "-"
+	if newPort > 0 {
+		hostPortText = strconv.Itoa(newPort)
+	}
+	jl.header("slot: %s | host port: %s | project: %s | dir: %s", slotID, hostPortText, project, slotDir)
 
 	network := ""
 	if d.ng.Kind() == nginx.AddressNetwork {
@@ -1116,4 +1173,11 @@ func (d *Deployer) ListServices(ctx context.Context) ([]ServiceView, error) {
 		out = append(out, v)
 	}
 	return out, nil
+}
+
+func orPlaceholder(s, placeholder string) string {
+	if strings.TrimSpace(s) == "" {
+		return placeholder
+	}
+	return s
 }

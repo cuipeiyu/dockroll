@@ -173,9 +173,10 @@ func (c *Client) ImagePull(ctx context.Context, ref string) error {
 }
 
 type ImageInfo struct {
-	ID       string   `json:"Id"`
-	RepoTags []string `json:"RepoTags"`
-	Config   struct {
+	ID          string   `json:"Id"`
+	RepoTags    []string `json:"RepoTags"`
+	RepoDigests []string `json:"RepoDigests"`
+	Config      struct {
 		ExposedPorts map[string]json.RawMessage `json:"ExposedPorts"`
 	} `json:"Config"`
 }

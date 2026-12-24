@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/cuipeiyu/dockroll/main/install.sh |
 - `--uninstall` stops and disables the service, removing the unit and binary (config and data are kept)
 - macOS: binary only
 
-Output language follows the locale (`DOCKROLL_LANG=en|zh` overrides). The script needs root (writes `/usr/local/bin`, `/etc`, the unit, reloads nginx, installs compose when asked) — always run it through `| sudo sh`.
+The script needs root (writes `/usr/local/bin`, `/etc`, the unit, reloads nginx, installs compose when asked) — always run it through `| sudo sh`.
 
 Extra options (via `sh -s --`):
 
@@ -116,12 +116,16 @@ dockroll job <job_id>             # progress of a deployment
 dockroll logs api                 # last 50 lines of the current slot's deploy.log
 dockroll logs api --full -n 200   # full operation log (dockroll.log)
 dockroll logs api -f              # follow
+dockroll upgrade                  # replace the binary with the latest release
 dockroll version
 ```
 
 - `--json` on `deploy` / `services` / `status` / `job` prints the raw API response
 - `--wait` follows the job, prints each step, and exits 1 when the deployment fails or `--wait-timeout` (default 15m) expires
 - `logs` reads the slot directory on the local disk, so it only works where `/var/lib/dockroll` is reachable; use SSH for remote hosts
+- `upgrade` (needs root) downloads the release binary for this platform, verifies it against `SHA256SUMS` and swaps `/usr/local/bin/dockroll` atomically; no previous copy is kept
+  - deployments in progress: writes an empty `dockroll.prev` restart marker (not a backup binary). The daemon then rejects new deployments (`503`), exits once the active jobs finish, systemd restarts it on the new binary, and the new process deletes the marker on startup
+  - idle service: asks on the terminal before `systemctl restart dockroll`; declining or having no terminal leaves the manual command. A leftover `dockroll.prev` is removed on every start
 - `dockroll` without a subcommand (or `dockroll serve`) starts the daemon as before
 
 ## Deploy API
@@ -133,6 +137,7 @@ Listens on `127.0.0.1:9000` by default. With `auth_token` set, requests need `Au
 | POST | `/internal/deploy` | Body: `name` (required), `image` (overrides the primary service image; required unless `compose` in the same request provides one), `compose` (standard compose YAML; stored per service and optional on later deploys), `workdir` (optional absolute dir for relative paths / `.env`, defaults to the stored compose dir). Returns `202` with a `job_id`; a concurrent deploy of the same service returns `409` |
 | GET | `/internal/jobs/{id}` | Deployment progress: `status`, `step`, `error`, timestamps |
 | GET | `/internal/services` | Services with effective settings, current container, endpoint and running state |
+| GET | `/internal/active` | Deployments still queued or running (`{"active":[...]}`); used by `dockroll upgrade` to defer its restart until they finish |
 | GET | `/healthz` | Health check, returns the version |
 
 ```bash
@@ -184,6 +189,8 @@ The same directory is the troubleshooting dump for that deployment:
 | `docker-compose.yml` | Rendered compose for this slot (removed when the slot is retired) |
 | `deploy.log` | Deployment log: steps, timing, routing/canary decisions, final result |
 | `dockroll.log` | Full operation log: compose commands with their complete output, every health probe, upstream writes, nginx validation/reload, errors |
+
+Both logs start with the same header block: dockroll version, job id, service, requested and effective image, image ID and repo digests, target port / health path / canary / weights / workdir, and the slot id, host port, compose project and directory.
 
 Logs are kept after the old slot is torn down (a later deploy reusing the same slot id starts fresh logs). A deploy that ends before a slot exists (validation/pull failure, or "already up to date") writes its logs to `slots/<name>-job-<job_id>/`.
 

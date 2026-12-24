@@ -29,6 +29,7 @@ func New(cfg *config.Config, st *store.Store, dep *deployer.Deployer, log *slog.
 	mux.HandleFunc("POST /internal/deploy", s.handleDeploy)
 	mux.HandleFunc("GET /internal/jobs/{id}", s.handleJob)
 	mux.HandleFunc("GET /internal/services", s.handleServices)
+	mux.HandleFunc("GET /internal/active", s.handleActive)
 	mux.HandleFunc("GET /internal/healthz", s.handleHealth)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	return mux
@@ -111,6 +112,10 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 	}
 	jobID, busy, err := s.dep.Deploy(name, image, composeYAML, workdir)
 	if err != nil {
+		if errors.Is(err, deployer.ErrDraining) {
+			writeErr(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
 		s.log.Warn("enqueue deploy rejected", "service", name, "err", err)
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -156,6 +161,19 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"services": svcs})
+}
+
+func (s *Server) handleActive(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	jobs, err := s.dep.ListActiveDeployments()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"active": jobs})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

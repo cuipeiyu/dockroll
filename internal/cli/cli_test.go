@@ -2,7 +2,9 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/cuipeiyu/dockroll/internal/upgrader"
 )
 
 const fixtureServices = `{"services":[{
@@ -333,4 +337,254 @@ func TestUnknownCommandAndHelp(t *testing.T) {
 
 func jsonDecodeBody(r *http.Request, v any) error {
 	return json.NewDecoder(r.Body).Decode(v)
+}
+
+// --- upgrade -----------------------------------------------------------------
+
+// stubUpgradeHooks points the upgrade command at a temp binary dir and
+// restores every hook after the test.
+func stubUpgradeHooks(t *testing.T) {
+	t.Helper()
+	origPath := upgradeBinaryPath
+	origRun := upgradeRun
+	origActive := upgradeActive
+	origActiveJobs := upgradeActiveJobs
+	origPrompt := upgradePrompt
+	origRestart := upgradeRestart
+	origWait := upgradeWait
+	upgradeBinaryPath = filepath.Join(t.TempDir(), "dockroll")
+	upgradeActiveJobs = func(c *apiClient) ([]jobInfo, error) { return nil, nil }
+	t.Cleanup(func() {
+		upgradeBinaryPath = origPath
+		upgradeRun = origRun
+		upgradeActive = origActive
+		upgradeActiveJobs = origActiveJobs
+		upgradePrompt = origPrompt
+		upgradeRestart = origRestart
+		upgradeWait = origWait
+	})
+}
+
+func TestUpgradeRestartFlow(t *testing.T) {
+	stubUpgradeHooks(t)
+	var restarted, waited bool
+	upgradeRun = func(ctx context.Context, opt upgrader.Options) (*upgrader.Result, error) {
+		if opt.CurrentVersion != "test" || opt.BinaryPath != upgradeBinaryPath || opt.Tag != "" {
+			t.Errorf("unexpected options: %+v", opt)
+		}
+		return &upgrader.Result{OldVersion: "test", NewVersion: "v9.9.9", Updated: true, Path: opt.BinaryPath}, nil
+	}
+	upgradeActive = func() bool { return true }
+	upgradePrompt = func(q string) (bool, bool) {
+		if !strings.Contains(q, "Restart dockroll now?") {
+			t.Errorf("unexpected prompt %q", q)
+		}
+		return true, true
+	}
+	upgradeRestart = func() error { restarted = true; return nil }
+	upgradeWait = func(ctx context.Context, base, want string, timeout time.Duration) error {
+		waited = true
+		if base != "http://127.0.0.1:9000" || want != "v9.9.9" {
+			t.Errorf("wait base=%q want=%q", base, want)
+		}
+		return nil
+	}
+	code, out, errb := runCLI(t, "", "upgrade", "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" {
+		t.Fatalf("code=%d stderr=%q", code, errb)
+	}
+	if !restarted || !waited {
+		t.Fatalf("restarted=%v waited=%v", restarted, waited)
+	}
+	for _, want := range []string{"upgraded test -> v9.9.9", "service restarted; running v9.9.9"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestUpgradeAlreadyUpToDate(t *testing.T) {
+	stubUpgradeHooks(t)
+	upgradeRun = func(ctx context.Context, opt upgrader.Options) (*upgrader.Result, error) {
+		return &upgrader.Result{OldVersion: "v1.0.0", NewVersion: "v1.0.0", Updated: false}, nil
+	}
+	upgradeActive = func() bool { t.Fatal("active check must not run when nothing changed"); return false }
+	code, out, errb := runCLI(t, "", "upgrade", "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" || !strings.Contains(out, "already up to date (v1.0.0)") {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errb)
+	}
+}
+
+func TestUpgradeRestartDeclinedAndNoTTY(t *testing.T) {
+	stubUpgradeHooks(t)
+	upgradeRun = func(ctx context.Context, opt upgrader.Options) (*upgrader.Result, error) {
+		return &upgrader.Result{OldVersion: "v1", NewVersion: "v2", Updated: true, Path: opt.BinaryPath}, nil
+	}
+	upgradeActive = func() bool { return true }
+	upgradeRestart = func() error { t.Fatal("restart must not run when declined"); return nil }
+
+	upgradePrompt = func(string) (bool, bool) { return false, true }
+	code, out, errb := runCLI(t, "", "upgrade", "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" || !strings.Contains(out, "not restarted; apply the upgrade with: systemctl restart dockroll") {
+		t.Fatalf("declined: code=%d out=%q err=%q", code, out, errb)
+	}
+
+	upgradePrompt = func(string) (bool, bool) { return false, false }
+	code, out, errb = runCLI(t, "", "upgrade", "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" || !strings.Contains(out, "no terminal for confirmation; restart manually: systemctl restart dockroll") {
+		t.Fatalf("no tty: code=%d out=%q err=%q", code, out, errb)
+	}
+}
+
+func TestUpgradeServiceInactive(t *testing.T) {
+	stubUpgradeHooks(t)
+	upgradeRun = func(ctx context.Context, opt upgrader.Options) (*upgrader.Result, error) {
+		return &upgrader.Result{OldVersion: "v1", NewVersion: "v2", Updated: true, Path: opt.BinaryPath}, nil
+	}
+	upgradeActive = func() bool { return false }
+	upgradePrompt = func(string) (bool, bool) {
+		t.Fatal("prompt must not run when service is inactive")
+		return false, false
+	}
+	code, out, errb := runCLI(t, "", "upgrade", "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errb)
+	}
+	if !strings.Contains(out, "upgraded v1 -> v2") ||
+		(!strings.Contains(out, "service is not active") && !strings.Contains(out, "no systemd here")) {
+		t.Fatalf("output:\n%s", out)
+	}
+}
+
+func TestUpgradeErrors(t *testing.T) {
+	stubUpgradeHooks(t)
+	upgradeActive = func() bool { return true }
+	upgradePrompt = func(string) (bool, bool) { return true, true }
+
+	upgradeRun = func(ctx context.Context, opt upgrader.Options) (*upgrader.Result, error) {
+		return nil, errors.New("checksum mismatch")
+	}
+	code, _, errb := runCLI(t, "", "upgrade", "--config", "/nonexistent/config.yaml")
+	if code != 1 || !strings.Contains(errb, "upgrade failed: checksum mismatch") {
+		t.Fatalf("run error: code=%d stderr=%q", code, errb)
+	}
+
+	upgradeRun = func(ctx context.Context, opt upgrader.Options) (*upgrader.Result, error) {
+		return &upgrader.Result{OldVersion: "v1", NewVersion: "v2", Updated: true, Path: opt.BinaryPath}, nil
+	}
+	upgradeRestart = func() error { return errors.New("boom") }
+	code, _, errb = runCLI(t, "", "upgrade", "--config", "/nonexistent/config.yaml")
+	if code != 1 || !strings.Contains(errb, "restarting dockroll failed: boom") {
+		t.Fatalf("restart error: code=%d stderr=%q", code, errb)
+	}
+
+	upgradeRestart = func() error { return nil }
+	upgradeWait = func(ctx context.Context, base, want string, timeout time.Duration) error {
+		return errors.New("health check did not report version v2")
+	}
+	code, _, errb = runCLI(t, "", "upgrade", "--config", "/nonexistent/config.yaml")
+	if code != 1 || !strings.Contains(errb, "service restarted, but health check did not report version v2") {
+		t.Fatalf("wait error: code=%d stderr=%q", code, errb)
+	}
+}
+
+func TestUpgradeUsageAndUnwritableDir(t *testing.T) {
+	code, _, errb := runCLI(t, "", "upgrade", "extra")
+	if code != 1 || !strings.Contains(errb, "usage: dockroll upgrade") {
+		t.Fatalf("extra arg: code=%d stderr=%q", code, errb)
+	}
+	file := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := probeWritableDir(filepath.Join(file, "sub")); err == nil {
+		t.Fatal("expected error when parent is a regular file")
+	}
+}
+
+func TestWaitServiceVersion(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		if atomic.AddInt32(&calls, 1) == 1 {
+			_, _ = w.Write([]byte(`{"status":"ok","version":"v1"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok","version":"v2"}`))
+	}))
+	defer srv.Close()
+
+	if err := waitServiceVersion(context.Background(), srv.URL, "v2", 3*time.Second); err != nil {
+		t.Fatalf("expected version match, got %v", err)
+	}
+	if err := waitServiceVersion(context.Background(), srv.URL, "v3", 50*time.Millisecond); err == nil || !strings.Contains(err.Error(), "v3") {
+		t.Fatalf("expected timeout mentioning target version, got %v", err)
+	}
+}
+
+func TestUpgradeDefersRestartWhenDeploymentsActive(t *testing.T) {
+	stubUpgradeHooks(t)
+	upgradeRun = func(ctx context.Context, opt upgrader.Options) (*upgrader.Result, error) {
+		return &upgrader.Result{OldVersion: "v1", NewVersion: "v2", Updated: true, Path: opt.BinaryPath}, nil
+	}
+	upgradeActive = func() bool { return true }
+	upgradeActiveJobs = func(c *apiClient) ([]jobInfo, error) {
+		return []jobInfo{{ID: "j7", Service: "api", Status: "running", Step: "canary"}}, nil
+	}
+	upgradePrompt = func(string) (bool, bool) {
+		t.Fatal("prompt must not run when deployments are active")
+		return false, false
+	}
+	upgradeRestart = func() error { t.Fatal("restart must not run when deployments are active"); return nil }
+
+	code, out, errb := runCLI(t, "", "upgrade", "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errb)
+	}
+	for _, want := range []string{
+		"upgraded v1 -> v2",
+		"job j7 service=api step=canary",
+		"restart after they finish and run the new binary",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+	if !upgrader.RestartPending(upgradeBinaryPath) {
+		t.Fatalf("restart marker %s was not written", upgrader.RestartMarkerPath(upgradeBinaryPath))
+	}
+}
+
+func TestUpgradeActiveQueryFailureDoesNotRestart(t *testing.T) {
+	stubUpgradeHooks(t)
+	upgradeRun = func(ctx context.Context, opt upgrader.Options) (*upgrader.Result, error) {
+		return &upgrader.Result{OldVersion: "v1", NewVersion: "v2", Updated: true, Path: opt.BinaryPath}, nil
+	}
+	upgradeActive = func() bool { return true }
+	upgradeRestart = func() error { t.Fatal("restart must not run when active jobs are unknown"); return nil }
+	upgradePrompt = func(string) (bool, bool) {
+		t.Fatal("prompt must not run when active jobs are unknown")
+		return false, false
+	}
+
+	upgradeActiveJobs = func(c *apiClient) ([]jobInfo, error) { return nil, errors.New("connection refused") }
+	code, _, errb := runCLI(t, "", "upgrade", "--config", "/nonexistent/config.yaml")
+	if code != 1 || !strings.Contains(errb, "cannot query active deployments: connection refused") {
+		t.Fatalf("query error: code=%d stderr=%q", code, errb)
+	}
+	if upgrader.RestartPending(upgradeBinaryPath) {
+		t.Fatal("marker must not be written when active jobs are unknown")
+	}
+
+	// An older daemon without /internal/active falls back to the prompt flow.
+	upgradeActiveJobs = func(c *apiClient) ([]jobInfo, error) { return nil, errEndpointUnsupported }
+	upgradePrompt = func(string) (bool, bool) { return false, true }
+	upgradeRestart = func() error { t.Fatal("must not restart when declined"); return nil }
+	code, out, errb := runCLI(t, "", "upgrade", "--config", "/nonexistent/config.yaml")
+	if code != 0 || !strings.Contains(errb, "cannot defer restart") || !strings.Contains(out, "not restarted") {
+		t.Fatalf("fallback: code=%d out=%q err=%q", code, out, errb)
+	}
 }
