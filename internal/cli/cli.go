@@ -34,6 +34,7 @@ Usage:
   dockroll status <name> [flags]      show one service
   dockroll job <job-id> [flags]       show deployment progress
   dockroll logs <name> [flags]        show logs of the current slot
+  dockroll nginx reload [flags]       validate and reload nginx (shared lock with deploys)
   dockroll upgrade [flags]            replace the binaries with the latest release, then offer to restart
   dockroll serve [flags]              start the daemon (dispatches to dockroll-agent serve)
   dockroll agent [args]               run dockroll-agent directly (plugin dispatch)
@@ -89,6 +90,8 @@ func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Write
 		return cmdJob(args[1:], stdout, stderr)
 	case "logs":
 		return cmdLogs(args[1:], stdout, stderr)
+	case "nginx":
+		return cmdNginx(args[1:], stdout, stderr)
 	case "upgrade":
 		return cmdUpgrade(args[1:], version, stdout, stderr)
 	case "serve":
@@ -990,4 +993,50 @@ func waitServiceVersion(ctx context.Context, base, want string, timeout time.Dur
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
+}
+
+// --- nginx -------------------------------------------------------------------
+
+func cmdNginx(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		return fail(stderr, "usage: dockroll nginx <reload|...> [flags]")
+	}
+	switch args[0] {
+	case "reload":
+		return cmdNginxReload(args[1:], stdout, stderr)
+	case "help", "-h", "--help":
+		fmt.Fprintln(stdout, "usage: dockroll nginx reload [--host user@host]")
+		return 0
+	default:
+		return fail(stderr, "unknown nginx subcommand %q (usage: dockroll nginx reload)", args[0])
+	}
+}
+
+func cmdNginxReload(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("dockroll nginx reload", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath, rawURL, rawToken, host := addCommonFlags(fs)
+	pos, help, err := parseFlags(fs, args)
+	if help {
+		return 0
+	}
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	if len(pos) != 0 {
+		return fail(stderr, "usage: dockroll nginx reload")
+	}
+	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken, *host)
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	status, body, err := client.do(http.MethodPost, "/internal/nginx/reload", nil, "")
+	if err != nil {
+		return fail(stderr, "request failed: %v", err)
+	}
+	if status != http.StatusOK {
+		return fail(stderr, "%v", apiError(status, body))
+	}
+	fmt.Fprintln(stdout, "nginx validated and reloaded")
+	return 0
 }

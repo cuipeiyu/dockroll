@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/cuipeiyu/dockroll/internal/config"
@@ -28,12 +29,15 @@ const (
 type Manager struct {
 	dk          *docker.Client
 	mode        string // host | docker
-	containerID string
+	container   string // container name/ID selector (resolved dynamically on every call)
+	containerID string // last resolved container id
 	kind        AddressKind
 	network     string
 	upstreamDir string
 	reloadCmd   string
 	validateCmd string
+
+	mu sync.Mutex // global nginx transaction lock (config writes + reloads)
 }
 
 type Server struct {
@@ -48,6 +52,64 @@ func (m *Manager) Kind() AddressKind   { return m.kind }
 func (m *Manager) Network() string     { return m.network }
 func (m *Manager) UpstreamDir() string { return m.upstreamDir }
 func (m *Manager) ContainerID() string { return m.containerID }
+
+// WithLock runs fn under the global nginx transaction lock. Config writes and
+// reloads (upstreams, site releases, image swaps) must share this lock so two
+// writers never interleave their file change and reload.
+func (m *Manager) WithLock(fn func() error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return fn()
+}
+
+// resolveContainer finds the nginx container on every call instead of trusting
+// a startup-cached id: recreating or upgrading the nginx container keeps the
+// daemon working without a restart.
+func (m *Manager) resolveContainer(ctx context.Context) (string, error) {
+	list, err := m.dk.ContainerList(ctx, false, nil)
+	if err != nil {
+		return "", fmt.Errorf("list containers: %w", err)
+	}
+	var cands []docker.ContainerSummary
+	for _, c := range list {
+		if m.container != "" {
+			if containerMatches(c, m.container) {
+				cands = append(cands, c)
+			}
+			continue
+		}
+		if strings.Contains(strings.ToLower(c.Image), "nginx") {
+			cands = append(cands, c)
+		}
+	}
+	switch len(cands) {
+	case 0:
+		if m.container != "" {
+			return "", fmt.Errorf("nginx container %q is not running", m.container)
+		}
+		return "", errors.New("no running nginx container found")
+	case 1:
+		m.containerID = cands[0].ID
+		return cands[0].ID, nil
+	default:
+		for _, c := range cands {
+			if c.ID == m.containerID {
+				return c.ID, nil
+			}
+		}
+		return "", fmt.Errorf("multiple nginx containers found [%s]; set nginx.container to pick one", candNames(cands))
+	}
+}
+
+func containerNameOf(c docker.ContainerSummary) string {
+	if len(c.Names) > 0 {
+		return strings.TrimPrefix(c.Names[0], "/")
+	}
+	if len(c.ID) > 12 {
+		return c.ID[:12]
+	}
+	return c.ID
+}
 
 // New detects nginx deployment mode (unless explicitly configured) and
 // derives the upstream address scheme and reload strategy from it.
@@ -108,7 +170,7 @@ func New(ctx context.Context, nc config.Nginx, dk *docker.Client) (*Manager, err
 		return nil, fmt.Errorf("unknown nginx.mode %q (want auto|host|docker)", nc.Mode)
 	}
 
-	m := &Manager{dk: dk, mode: mode, upstreamDir: nc.UpstreamDir, reloadCmd: nc.ReloadCommand, validateCmd: nc.ValidateCommand}
+	m := &Manager{dk: dk, mode: mode, container: strings.TrimSpace(nc.Container), upstreamDir: nc.UpstreamDir, reloadCmd: nc.ReloadCommand, validateCmd: nc.ValidateCommand}
 	if mode == "host" {
 		m.kind = AddressHostPort
 		return m, nil
@@ -120,6 +182,12 @@ func New(ctx context.Context, nc config.Nginx, dk *docker.Client) (*Manager, err
 		return nil, fmt.Errorf("inspect nginx container: %w", err)
 	}
 	m.containerID = cid
+	if m.container == "" {
+		// Remember the resolved name so a recreated container with the same
+		// name is still found, while unrelated nginx containers added later
+		// do not make the selection ambiguous.
+		m.container = containerNameOf(cands[0])
+	}
 	if ins.HostConfig.NetworkMode == "host" {
 		m.kind = AddressHostPort
 		return m, nil
@@ -252,7 +320,11 @@ func (m *Manager) Validate(ctx context.Context) error {
 		}
 		return nil
 	default:
-		code, out, err := m.dk.Exec(ctx, m.containerID, []string{"nginx", "-t"})
+		cid, err := m.resolveContainer(ctx)
+		if err != nil {
+			return err
+		}
+		code, out, err := m.dk.Exec(ctx, cid, []string{"nginx", "-t"})
 		if err != nil {
 			return fmt.Errorf("nginx -t (container): %w", err)
 		}
@@ -291,8 +363,18 @@ func (m *Manager) Reload(ctx context.Context) error {
 		}
 		return nil
 	default:
-		if err := m.dk.ContainerKill(ctx, m.containerID, "SIGHUP"); err != nil {
+		cid, err := m.resolveContainer(ctx)
+		if err != nil {
+			return err
+		}
+		// `nginx -s reload` works regardless of what runs as PID 1 in the
+		// container, unlike sending SIGHUP to the container.
+		code, out, err := m.dk.Exec(ctx, cid, []string{"nginx", "-s", "reload"})
+		if err != nil {
 			return fmt.Errorf("reload nginx container: %w", err)
+		}
+		if code != 0 {
+			return fmt.Errorf("reload nginx container: exit %d: %s", code, strings.TrimSpace(out))
 		}
 		return nil
 	}
@@ -310,7 +392,11 @@ func (m *Manager) HasUpstreamInclude(ctx context.Context) (bool, error) {
 		}
 		return strings.Contains(string(out), needle), nil
 	default:
-		_, out, err := m.dk.Exec(ctx, m.containerID, []string{"nginx", "-T"})
+		cid, err := m.resolveContainer(ctx)
+		if err != nil {
+			return false, err
+		}
+		_, out, err := m.dk.Exec(ctx, cid, []string{"nginx", "-T"})
 		if err != nil {
 			return false, err
 		}

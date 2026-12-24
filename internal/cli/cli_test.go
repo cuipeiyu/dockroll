@@ -732,3 +732,31 @@ func TestRunAgentDispatch(t *testing.T) {
 		t.Fatalf("expected failure for missing binary, got %d", code)
 	}
 }
+
+func TestNginxReload(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/internal/nginx/reload" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"reloaded"}`))
+	}))
+	defer srv.Close()
+
+	code, out, errb := runCLI(t, "", "nginx", "reload", "--url", srv.URL, "--config", "/nonexistent/config.yaml", "--token", "tok")
+	if code != 0 || errb != "" || !strings.Contains(out, "validated and reloaded") {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errb)
+	}
+	code, _, errb = runCLI(t, "", "nginx", "reload", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	if code != 1 || !strings.Contains(errb, "unauthorized") {
+		t.Fatalf("code=%d err=%q", code, errb)
+	}
+	code, _, errb = runCLI(t, "", "nginx", "bogus")
+	if code != 1 || !strings.Contains(errb, "unknown nginx subcommand") {
+		t.Fatalf("code=%d err=%q", code, errb)
+	}
+}

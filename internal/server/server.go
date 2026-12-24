@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/cuipeiyu/dockroll/internal/config"
 	"github.com/cuipeiyu/dockroll/internal/deployer"
@@ -30,6 +32,7 @@ func New(cfg *config.Config, st *store.Store, dep *deployer.Deployer, log *slog.
 	mux.HandleFunc("GET /internal/jobs/{id}", s.handleJob)
 	mux.HandleFunc("GET /internal/services", s.handleServices)
 	mux.HandleFunc("GET /internal/active", s.handleActive)
+	mux.HandleFunc("POST /internal/nginx/reload", s.handleNginxReload)
 	mux.HandleFunc("GET /internal/healthz", s.handleHealth)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	return mux
@@ -174,6 +177,20 @@ func (s *Server) handleActive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"active": jobs})
+}
+
+func (s *Server) handleNginxReload(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	if err := s.dep.ReloadNginx(ctx); err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "reloaded"})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

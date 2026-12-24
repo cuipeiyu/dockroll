@@ -125,6 +125,7 @@ dockroll job <job_id>             # progress of a deployment
 dockroll logs api                 # last 50 lines of the current slot's deploy.log
 dockroll logs api --full -n 200   # full operation log (dockroll.log)
 dockroll logs api -f              # follow
+dockroll nginx reload             # validate (nginx -t) and reload nginx under the global lock
 dockroll upgrade                  # replace both binaries with the latest release
 dockroll version
 ```
@@ -143,6 +144,7 @@ Listens on `127.0.0.1:9000` by default. With `auth_token` set, requests need `Au
 
 | Method | Path | Description |
 |---|---|---|
+| POST | `/internal/nginx/reload` | Run `nginx -t` and reload under the global nginx lock (used after out-of-band config changes; shared with upstream writes and image swaps) |
 | POST | `/internal/deploy` | Body: `name` (required), `image` (overrides the primary service image; required unless `compose` in the same request provides one), `compose` (standard compose YAML; stored per service and optional on later deploys), `workdir` (optional absolute dir for relative paths / `.env`, defaults to the stored compose dir). Returns `202` with a `job_id`; a concurrent deploy of the same service returns `409` |
 | GET | `/internal/jobs/{id}` | Deployment progress: `status`, `step`, `error`, timestamps |
 | GET | `/internal/services` | Services with effective settings, current container, endpoint and running state |
@@ -171,6 +173,7 @@ curl -s http://127.0.0.1:9000/internal/services
 - One file, every service uses `image:` (`build:` is rejected), no `network_mode`, and only the primary service may declare `ports`
 - `container_name` is removed; the primary service's host port bindings are moved to `expose` and replaced by `127.0.0.1:<slot>:<target>`
 - Primary selection: a single service is inferred; with several, set `x-dockroll.service`. Target port: `x-dockroll.port`, else the unique container port in `ports`/`expose`. Port entries with `${VAR}` are rejected
+- `x-dockroll.strategy: singleton` (default `bluegreen`) is for the entry nginx itself: the original `ports`, `container_name` and networks are kept, no slot is allocated and no upstream is written. Deploy = pull new image, run `x-dockroll.validate` (default `nginx -t`) in a throwaway compose container, `docker compose -p dockroll_<name> up -d` in place, then roll back to the previous image on failure. Expect a short port gap during the container swap; 80/443 cannot be shared by two instances
 - This block sets per-service defaults (all optional; `config.yaml` overrides win):
 
   ```yaml
@@ -182,6 +185,8 @@ curl -s http://127.0.0.1:9000/internal/services
     weight_new: 9
     weight_old: 1
     stop_timeout: 15
+    # strategy: singleton    # for the entry nginx itself (keeps ports/container_name)
+    # validate: "nginx -t"   # singleton pre-validation command
   ```
 
 - Runs as its own compose project `dockroll_<name>_<slot>`; relative paths resolve against `workdir` (or the stored compose dir). Named volumes without an explicit `name:` are per-slot — use `name:`/external for persistent data, and keep stateful services out of the managed compose

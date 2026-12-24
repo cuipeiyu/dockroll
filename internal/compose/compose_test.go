@@ -311,3 +311,80 @@ func TestRenderWritesProjectNameAndHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestParseAndRenderSingleton(t *testing.T) {
+	src := []byte(`services:
+  nginx:
+    image: nginx:1.27
+    container_name: my-nginx
+    ports: ["80:80", "443:443"]
+    volumes: ["./conf:/etc/nginx/conf.d:ro"]
+x-dockroll:
+  strategy: singleton
+  validate: "nginx -t"
+`)
+	p, err := Parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Strategy != "singleton" || p.Primary != "nginx" {
+		t.Fatalf("parsed = %+v", p)
+	}
+	out, err := Render(src, RenderInput{
+		SlotID:      "singleton",
+		Service:     "gateway",
+		Image:       "nginx:1.27.3",
+		ProjectDir:  "/srv/gateway",
+		ProjectName: "dockroll_gateway",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(out)
+	var doc struct {
+		Services map[string]struct {
+			Image         string            `yaml:"image"`
+			ContainerName string            `yaml:"container_name"`
+			Ports         []string          `yaml:"ports"`
+			Expose        []string          `yaml:"expose"`
+			Labels        map[string]string `yaml:"labels"`
+		} `yaml:"services"`
+		Name string `yaml:"name"`
+	}
+	if err := yaml.Unmarshal(out, &doc); err != nil {
+		t.Fatal(err)
+	}
+	svc := doc.Services["nginx"]
+	if svc.Image != "nginx:1.27.3" {
+		t.Fatalf("image = %q", svc.Image)
+	}
+	if svc.ContainerName != "my-nginx" {
+		t.Fatalf("container_name = %q, want preserved", svc.ContainerName)
+	}
+	if len(svc.Ports) != 2 || svc.Ports[0] != "80:80" || svc.Ports[1] != "443:443" {
+		t.Fatalf("ports = %v, want untouched", svc.Ports)
+	}
+	if len(svc.Expose) != 0 {
+		t.Fatalf("expose = %v, want none", svc.Expose)
+	}
+	if doc.Name != "dockroll_gateway" {
+		t.Fatalf("name = %q", doc.Name)
+	}
+	if svc.Labels["dockroll.slot"] != "singleton" || svc.Labels["dockroll.strategy"] != "singleton" ||
+		svc.Labels["dockroll.primary"] != "true" || svc.Labels["dockroll.service"] != "gateway" {
+		t.Fatalf("labels = %v", svc.Labels)
+	}
+	if _, hasPort := svc.Labels["dockroll.port"]; hasPort {
+		t.Fatalf("singleton must not carry a slot port label: %v", svc.Labels)
+	}
+	if !strings.Contains(text, "nginx -t") || strings.Contains(text, "8080:80") {
+		t.Fatalf("unexpected render:\n%s", text)
+	}
+}
+
+func TestParseRejectsUnknownStrategy(t *testing.T) {
+	src := []byte("services:\n  web:\n    image: app:1\nx-dockroll:\n  strategy: rolling\n")
+	if _, err := Parse(src); err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("expected strategy error, got %v", err)
+	}
+}

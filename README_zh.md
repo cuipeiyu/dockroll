@@ -125,6 +125,7 @@ dockroll job <job_id>             # 部署进度
 dockroll logs api                 # 当前 slot 的 deploy.log 最后 50 行
 dockroll logs api --full -n 200   # 完整操作日志（dockroll.log）
 dockroll logs api -f              # 跟随
+dockroll nginx reload             # 在全局锁下校验（nginx -t）并重载 nginx
 dockroll upgrade                  # 用最新 release 替换两个二进制
 dockroll version
 ```
@@ -143,6 +144,7 @@ dockroll version
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| POST | `/internal/nginx/reload` | 在全局 nginx 锁下执行 `nginx -t` 并重载（带外改配置后使用；与 upstream 写入、镜像切换共用锁） |
 | POST | `/internal/deploy` | 请求体：`name`（必填）、`image`（覆盖主服务镜像；同一次请求里带了 `compose` 且其中有镜像时可省）、`compose`（标准 compose YAML，按服务落盘，后续部署可省）、`workdir`（可选绝对路径，用于相对路径 / `.env`，默认取落盘 compose 所在目录）。返回 `202` 与 `job_id`；同一服务并发部署返回 `409` |
 | GET | `/internal/jobs/{id}` | 部署进度：`status`、`step`、`error`、时间 |
 | GET | `/internal/services` | 服务及生效配置、当前容器、端点、运行状态 |
@@ -171,6 +173,7 @@ curl -s http://127.0.0.1:9000/internal/services
 - 单文件；所有 service 必须写 `image:`（拒绝 `build:`），不允许 `network_mode`，只有主服务可以写 `ports`
 - `container_name` 会被删掉；主服务原有宿主端口映射搬到 `expose`，只保留 `127.0.0.1:<slot>:<target>`
 - 主服务：只有一个 service 时自动推断；多 service 用 `x-dockroll.service` 指定。目标端口：`x-dockroll.port`，否则取 `ports`/`expose` 里唯一的容器端口；端口里含 `${VAR}` 会被拒绝
+- `x-dockroll.strategy: singleton`（默认 `bluegreen`）用于入口 nginx 自身：保留原 `ports`、`container_name` 与网络，不分配 slot、不写 upstream。部署 = 拉新镜像 → 临时 compose 容器执行 `x-dockroll.validate`（默认 `nginx -t`）预校验 → `docker compose -p dockroll_<name> up -d` 原地重建 → 失败则用旧镜像回滚。容器替换期间有几秒端口空窗（80/443 不能两份共存），文档已写明
 - 这个顶层块设置每服务默认值（都可选，`config.yaml` 优先）：
 
   ```yaml
@@ -182,6 +185,8 @@ curl -s http://127.0.0.1:9000/internal/services
     weight_new: 9
     weight_old: 1
     stop_timeout: 15
+    # strategy: singleton    # 用于入口 nginx 自身（保留端口与 container_name）
+    # validate: "nginx -t"   # singleton 预校验命令
   ```
 
 - 每个 slot 是独立项目的 compose：`dockroll_<name>_<slot>`；相对路径按 `workdir`（或缺省时的落盘目录）解析。未显式 `name:` 的命名卷按 slot 各自独立——需要持久化的卷请写 `name:`/external，有状态服务不要放进被管理的 compose
