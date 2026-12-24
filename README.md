@@ -250,6 +250,12 @@ Builds are static pure-Go (`CGO_ENABLED=0`, `-trimpath`, `-tags netgo,osusergo`,
 - Needs root (or access to `docker.sock` and nginx commands) and the `docker compose` plugin
 - Single instance (SQLite single writer); no multi-node support
 
+## A note
+
+Built by wishing at an AI, one requirement at a time — with plenty of “no, not like that” and a few arguments about nginx along the way.
+
+Made with ❤️ from Hangzhou, China 🇨🇳.
+
 ## License
 
 Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) — see [LICENSE](LICENSE) for the full text, including the excluded-party terms.

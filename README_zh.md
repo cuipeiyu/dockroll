@@ -250,6 +250,13 @@ make test
 - 需要 root（或可访问 `docker.sock`、可执行 nginx 命令的权限）以及 `docker compose` 插件
 - 单实例（SQLite 单写者）；不支持多节点
 
+## 说明
+
+说到底，这就是对着 AI 许愿许出来的：一条条提需求，时不时来句“不是这个意思”，再跟它掰扯几轮 nginx，东西就有了。
+
+❤️ 爱来自中国 🇨🇳
+杭州制造，断桥不断线。
+
 ## 许可证
 
 采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)，完整条款（含排除方条款）见 [LICENSE](LICENSE)。
