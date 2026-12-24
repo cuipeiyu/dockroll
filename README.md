@@ -106,6 +106,8 @@ include /etc/nginx/upstreams/*.conf;
 include /etc/nginx/dockroll/sites/*/current/conf/*.conf;
 ```
 
+Release paths differ by nginx form: `managed` sees the sites root at `/etc/nginx/dockroll/sites` (the host `<nginx.sites_dir>` is bind-mounted there); a bare-metal nginx and an external nginx container reference the host path `<nginx.sites_dir>/<site>/current/...` (mount that directory into an external container at the same path).
+
 Secrets (TLS keys, htpasswd) go through `dockroll nginx secret put <name>` reading stdin; they are written 0600 under `nginx.secrets_dir` (mounted read-only in managed mode), never logged, and not rolled back with releases. Run `dockroll nginx reload` after rotating a secret.
 
 ### Managed nginx
@@ -285,7 +287,7 @@ Service names match `^[a-z0-9][a-z0-9_-]{0,31}$`. CLI flags: `--config`, `--list
 
 ## Auto-detection
 
-With `nginx.mode: auto`, dockroll looks for a running nginx container (image name contains `nginx`, or `nginx.container`) or a live host nginx process / systemd unit; ambiguity or nothing found fails startup.
+With `nginx.mode: auto`, dockroll looks for a running nginx container (image name contains `nginx`, or `nginx.container`) or a live host nginx process / systemd unit; ambiguity or nothing found fails startup. If application containers also use nginx-based images, auto detection sees several candidates — set `nginx.container` (and/or `nginx.mode`) explicitly. In docker mode the container is resolved again on every validate/reload, so recreating it does not require restarting dockroll.
 
 | nginx deployment | Upstream address | New slot |
 |---|---|---|

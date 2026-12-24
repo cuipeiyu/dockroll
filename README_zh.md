@@ -106,6 +106,8 @@ include /etc/nginx/upstreams/*.conf;
 include /etc/nginx/dockroll/sites/*/current/conf/*.conf;
 ```
 
+release 路径随 nginx 形态不同：`managed` 容器里站点根目录是 `/etc/nginx/dockroll/sites`（宿主 `<nginx.sites_dir>` 挂在这里）；裸机 nginx 和外部 nginx 容器使用宿主路径 `<nginx.sites_dir>/<site>/current/...`（外部容器需把该目录按相同路径挂进去）。
+
 secret（TLS 私钥、htpasswd 等）走 `dockroll nginx secret put <name>` 从 stdin 读取，以 0600 写入 `nginx.secrets_dir`（managed 模式只读挂载），不进日志，也不随 release 回滚。轮换后执行 `dockroll nginx reload`。
 
 ### 托管 nginx
@@ -285,7 +287,7 @@ curl -s http://127.0.0.1:9000/internal/services
 
 ## 自动探测
 
-`nginx.mode: auto` 时，找运行中的 nginx 容器（镜像名含 `nginx`，或 `nginx.container` 指定），或宿主活的 nginx 进程 / systemd 单元；有歧义或都没有则启动失败。
+`nginx.mode: auto` 时，找运行中的 nginx 容器（镜像名含 `nginx`，或 `nginx.container` 指定），或宿主活的 nginx 进程 / systemd 单元；有歧义或都没有则启动失败。如果应用容器本身也基于 nginx 镜像，自动探测会出现多个候选——请显式设置 `nginx.container`（和/或 `nginx.mode`）。docker 模式下每次校验/重载都会重新解析容器，容器重建后无需重启 dockroll。
 
 | nginx 形态 | upstream 地址 | 新 slot |
 |---|---|---|
