@@ -102,13 +102,35 @@ upstream dockroll_api {
 - Existing file without markers: the deploy fails and the file is left untouched
 - `server` lines you add outside the markers are never rewritten or removed by dockroll
 
+## CLI
+
+The same `dockroll` binary carries the management commands. They talk to the local daemon over HTTP (address and token come from `--config`, overridable with `--url` / `--token`; `DOCKROLL_TOKEN` works too), so they need no Docker access. Flags may appear before or after the service name.
+
+```bash
+# First deploy: send the compose file (or --compose - for stdin); later deploys only need --image
+dockroll deploy api --image ghcr.io/me/api:1.2.3 --compose ./docker-compose.yml --workdir /srv/api --wait
+
+dockroll services                 # table of services
+dockroll status api               # all effective fields for one service
+dockroll job <job_id>             # progress of a deployment
+dockroll logs api                 # last 50 lines of the current slot's deploy.log
+dockroll logs api --full -n 200   # full operation log (dockroll.log)
+dockroll logs api -f              # follow
+dockroll version
+```
+
+- `--json` on `deploy` / `services` / `status` / `job` prints the raw API response
+- `--wait` follows the job, prints each step, and exits 1 when the deployment fails or `--wait-timeout` (default 15m) expires
+- `logs` reads the slot directory on the local disk, so it only works where `/var/lib/dockroll` is reachable; use SSH for remote hosts
+- `dockroll` without a subcommand (or `dockroll serve`) starts the daemon as before
+
 ## Deploy API
 
 Listens on `127.0.0.1:9000` by default. With `auth_token` set, requests need `Authorization: Bearer <token>` or `X-Dockroll-Token`.
 
 | Method | Path | Description |
 |---|---|---|
-| POST | `/internal/deploy` | Body: `name` (required), `image` (overrides the primary service image; optional when compose has one), `compose` (standard compose YAML; stored per service and optional on later deploys), `workdir` (optional absolute dir for relative paths / `.env`, defaults to the stored compose dir). Returns `202` with a `job_id`; a concurrent deploy of the same service returns `409` |
+| POST | `/internal/deploy` | Body: `name` (required), `image` (overrides the primary service image; required unless `compose` in the same request provides one), `compose` (standard compose YAML; stored per service and optional on later deploys), `workdir` (optional absolute dir for relative paths / `.env`, defaults to the stored compose dir). Returns `202` with a `job_id`; a concurrent deploy of the same service returns `409` |
 | GET | `/internal/jobs/{id}` | Deployment progress: `status`, `step`, `error`, timestamps |
 | GET | `/internal/services` | Services with effective settings, current container, endpoint and running state |
 | GET | `/healthz` | Health check, returns the version |

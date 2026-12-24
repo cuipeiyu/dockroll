@@ -545,11 +545,12 @@ if [ "$LANG_CODE" = "zh" ]; then
 2) 配置文件: ${CONFIG_FILE}（改完执行 systemctl restart dockroll）
 3) nginx 站点接入: 在 server/location 中写
    proxy_pass http://dockroll_<service>;   # 服务名里的 - 写成 _，如 api-gateway → dockroll_api_gateway
-4) 触发一次部署并观察:
-   curl -s -X POST http://127.0.0.1:9000/internal/deploy \\
-     -H 'Content-Type: application/json' -d '{"name":"api","image":"nginx:alpine"}'
-   curl -s http://127.0.0.1:9000/internal/services
-   curl -s http://127.0.0.1:9000/internal/jobs/<job_id>
+4) 部署与管理:
+   dockroll deploy api --image nginx:alpine --compose ./docker-compose.yml --workdir /srv/api --wait
+   dockroll services
+   dockroll status api
+   dockroll logs api                 # 当前 slot 的 deploy.log；--full 看完整操作日志
+   dockroll help                     # 全部子命令
 EOF
 else
 	cat <<EOF
@@ -564,10 +565,11 @@ else
 2) Config file: ${CONFIG_FILE} (run systemctl restart dockroll after editing)
 3) Point your nginx site at the generated upstream:
    proxy_pass http://dockroll_<service>;   # '-' in service names becomes '_', e.g. api-gateway → dockroll_api_gateway
-4) Trigger a deployment and watch it:
-   curl -s -X POST http://127.0.0.1:9000/internal/deploy \\
-     -H 'Content-Type: application/json' -d '{"name":"api","image":"nginx:alpine"}'
-   curl -s http://127.0.0.1:9000/internal/services
-   curl -s http://127.0.0.1:9000/internal/jobs/<job_id>
+4) Deploy and manage:
+   dockroll deploy api --image nginx:alpine --compose ./docker-compose.yml --workdir /srv/api --wait
+   dockroll services
+   dockroll status api
+   dockroll logs api                 # current slot's deploy.log; --full for the full operation log
+   dockroll help                     # all subcommands
 EOF
 fi

@@ -1,0 +1,752 @@
+// Package cli implements the dockroll management subcommands. They talk to
+// the local daemon over HTTP using the address and token from the config file.
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/cuipeiyu/dockroll/internal/config"
+)
+
+// pollInterval is the job polling interval for `deploy --wait`.
+var pollInterval = time.Second
+
+const usageText = `dockroll - zero-downtime deployment daemon for single-host Docker
+
+Usage:
+  dockroll [flags]                    start the daemon (same as "dockroll serve")
+  dockroll serve [flags]              start the daemon
+  dockroll deploy <name> [flags]      trigger a deployment (pull, health check, canary, cut over)
+  dockroll services [flags]           list services
+  dockroll status <name> [flags]      show one service
+  dockroll job <job-id> [flags]       show deployment progress
+  dockroll logs <name> [flags]        show logs of the current slot
+  dockroll version                    print the version
+  dockroll help                       show this help
+
+Common flags (deploy/services/status/job/logs):
+  --config <path>   config file (default /etc/dockroll/config.yaml); resolves the daemon URL and token
+  --url <url>       daemon base URL (default: http://<listen> from config)
+  --token <token>   API token (default: auth_token from config or DOCKROLL_TOKEN)
+  --json            print raw JSON instead of a table (deploy/services/status/job)
+
+Deploy flags:
+  --image <ref>      image for the primary service (required unless --compose supplies one)
+  --compose <path>   compose file to store and deploy ("-" reads stdin); optional on later deploys
+  --workdir <dir>    absolute directory where relative paths and .env resolve
+  --wait             follow the job until it finishes; exits 1 on failure
+  --wait-timeout <d> maximum time to wait with --wait (default 15m)
+
+Logs flags:
+  --full             show the full operation log (dockroll.log) instead of deploy.log
+  -n <lines>         print the last N lines (default 50, 0 for everything)
+  -f                 follow the log as it grows
+`
+
+// Run executes a management subcommand and returns the process exit code.
+func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		Usage(stderr)
+		return 2
+	}
+	switch args[0] {
+	case "help", "-h", "--help", "-help":
+		fmt.Fprint(stdout, usageText)
+		return 0
+	case "version", "--version", "-version":
+		fmt.Fprintf(stdout, "dockroll %s\n", version)
+		return 0
+	case "deploy":
+		return cmdDeploy(args[1:], stdin, stdout, stderr)
+	case "services":
+		return cmdServices(args[1:], stdout, stderr)
+	case "status":
+		return cmdStatus(args[1:], stdout, stderr)
+	case "job":
+		return cmdJob(args[1:], stdout, stderr)
+	case "logs":
+		return cmdLogs(args[1:], stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "dockroll: unknown command %q\n\n", args[0])
+		Usage(stderr)
+		return 2
+	}
+}
+
+// Usage writes the top-level help text.
+func Usage(w io.Writer) {
+	fmt.Fprint(w, usageText)
+}
+
+// --- HTTP client -------------------------------------------------------------
+
+type apiClient struct {
+	base  string
+	token string
+	hc    *http.Client
+}
+
+func newAPIClient(cfgPath, rawURL, rawToken string) (*apiClient, error) {
+	cfg, err := config.Load(cfgPath, config.Overrides{})
+	if err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+	base := strings.TrimSpace(rawURL)
+	if base == "" {
+		base = "http://" + dialAddr(cfg.Listen)
+	} else if !strings.Contains(base, "://") {
+		base = "http://" + base
+	}
+	base = strings.TrimRight(base, "/")
+	token := rawToken
+	if token == "" {
+		token = cfg.AuthToken
+	}
+	return &apiClient{base: base, token: token, hc: &http.Client{Timeout: 30 * time.Second}}, nil
+}
+
+// dialAddr turns a listen address into one the CLI can dial on this host.
+func dialAddr(listen string) string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listen))
+	if err != nil {
+		return listen
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func (c *apiClient) do(method, path string, body []byte, contentType string) (int, []byte, error) {
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, c.base+path, rd)
+	if err != nil {
+		return 0, nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, data, nil
+}
+
+func apiError(status int, body []byte) error {
+	var e struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &e) == nil && e.Error != "" {
+		return fmt.Errorf("%s (HTTP %d)", e.Error, status)
+	}
+	msg := strings.TrimSpace(string(body))
+	if msg == "" {
+		msg = http.StatusText(status)
+	}
+	return fmt.Errorf("%s (HTTP %d)", msg, status)
+}
+
+// --- shared flag handling ----------------------------------------------------
+
+// splitArgs separates flags from positional arguments so flags may appear
+// anywhere on the command line (the standard flag package stops at the first
+// positional argument).
+func splitArgs(fs *flag.FlagSet, args []string) (flagArgs, positional []string, err error) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if len(a) > 1 && a[0] == '-' {
+			name := strings.TrimLeft(a, "-")
+			hasValue := false
+			if j := strings.IndexByte(name, '='); j >= 0 {
+				name = name[:j]
+				hasValue = true
+			}
+			f := fs.Lookup(name)
+			flagArgs = append(flagArgs, a)
+			if f != nil && !isBoolFlag(f) && !hasValue {
+				if i+1 >= len(args) {
+					return nil, nil, fmt.Errorf("flag needs an argument: %s", a)
+				}
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+			continue
+		}
+		positional = append(positional, a)
+	}
+	return flagArgs, positional, nil
+}
+
+func isBoolFlag(f *flag.Flag) bool {
+	b, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return ok && b.IsBoolFlag()
+}
+
+// parseFlags parses args (flags may be interleaved with positionals) and
+// returns the positional arguments. errHelp is reported separately so callers
+// can return exit code 0 for -h/--help.
+func parseFlags(fs *flag.FlagSet, args []string) (positional []string, errHelp bool, err error) {
+	flagArgs, pos, serr := splitArgs(fs, args)
+	if serr != nil {
+		return nil, false, serr
+	}
+	if perr := fs.Parse(flagArgs); perr != nil {
+		if errors.Is(perr, flag.ErrHelp) {
+			return nil, true, nil
+		}
+		return nil, false, perr
+	}
+	return pos, false, nil
+}
+
+func addCommonFlags(fs *flag.FlagSet) (cfgPath, rawURL, rawToken *string) {
+	cfgPath = fs.String("config", config.DefaultConfigPath, "config file path")
+	rawURL = fs.String("url", "", "daemon base URL")
+	rawToken = fs.String("token", "", "API token")
+	return cfgPath, rawURL, rawToken
+}
+
+func fail(w io.Writer, format string, args ...any) int {
+	fmt.Fprintf(w, "dockroll: "+format+"\n", args...)
+	return 1
+}
+
+func printJSON(w io.Writer, raw []byte) error {
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, bytes.TrimSpace(raw), "", "  "); err != nil {
+		_, werr := w.Write(raw)
+		return werr
+	}
+	buf.WriteByte('\n')
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+
+// --- payload types -----------------------------------------------------------
+
+type serviceInfo struct {
+	Name             string `json:"name"`
+	CurrentImage     string `json:"current_image"`
+	CurrentContainer string `json:"current_container"`
+	CurrentPort      int    `json:"current_port"`
+	Endpoint         string `json:"endpoint"`
+	Running          bool   `json:"running"`
+	ContainerPort    int    `json:"container_port"`
+	HealthPath       string `json:"health_path"`
+	Workdir          string `json:"workdir"`
+	CanarySeconds    int    `json:"canary_seconds"`
+	WeightNew        int    `json:"weight_new"`
+	WeightOld        int    `json:"weight_old"`
+	StopTimeout      int    `json:"stop_timeout"`
+	UpdatedAt        string `json:"updated_at"`
+	Slot             string `json:"slot"`
+	SlotDir          string `json:"slot_dir"`
+}
+
+type serviceList struct {
+	Services []serviceInfo `json:"services"`
+}
+
+type jobInfo struct {
+	ID         string `json:"job_id"`
+	Service    string `json:"service"`
+	Image      string `json:"image"`
+	Status     string `json:"status"`
+	Step       string `json:"step"`
+	Error      string `json:"error"`
+	CreatedAt  string `json:"created_at"`
+	FinishedAt string `json:"finished_at"`
+}
+
+func (c *apiClient) services() ([]serviceInfo, []byte, error) {
+	status, body, err := c.do(http.MethodGet, "/internal/services", nil, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	if status != http.StatusOK {
+		return nil, nil, apiError(status, body)
+	}
+	var list serviceList
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, nil, fmt.Errorf("decode services: %w", err)
+	}
+	return list.Services, body, nil
+}
+
+func (c *apiClient) job(id string) (*jobInfo, []byte, error) {
+	status, body, err := c.do(http.MethodGet, "/internal/jobs/"+id, nil, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	if status != http.StatusOK {
+		return nil, nil, apiError(status, body)
+	}
+	var j jobInfo
+	if err := json.Unmarshal(body, &j); err != nil {
+		return nil, nil, fmt.Errorf("decode job: %w", err)
+	}
+	return &j, body, nil
+}
+
+// --- deploy ------------------------------------------------------------------
+
+func cmdDeploy(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("dockroll deploy", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath, rawURL, rawToken := addCommonFlags(fs)
+	image := fs.String("image", "", "image for the primary service")
+	composePath := fs.String("compose", "", "compose file path, or - for stdin")
+	workdir := fs.String("workdir", "", "absolute project directory")
+	wait := fs.Bool("wait", false, "wait for the job to finish")
+	waitTimeout := fs.Duration("wait-timeout", 15*time.Minute, "maximum time to wait with --wait")
+	asJSON := fs.Bool("json", false, "print raw JSON")
+
+	pos, help, err := parseFlags(fs, args)
+	if help {
+		return 0
+	}
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	if len(pos) != 1 {
+		return fail(stderr, "usage: dockroll deploy <name> [--image <ref>] [--compose <file>] [--workdir <dir>] [--wait]")
+	}
+	name := pos[0]
+
+	payload := map[string]string{"name": name}
+	if strings.TrimSpace(*image) != "" {
+		payload["image"] = *image
+	}
+	if strings.TrimSpace(*workdir) != "" {
+		payload["workdir"] = *workdir
+	}
+	if *composePath != "" {
+		var data []byte
+		if *composePath == "-" {
+			data, err = io.ReadAll(stdin)
+		} else {
+			data, err = os.ReadFile(*composePath)
+		}
+		if err != nil {
+			return fail(stderr, "read compose: %v", err)
+		}
+		payload["compose"] = string(data)
+	}
+	if _, hasCompose := payload["compose"]; payload["image"] == "" && !hasCompose {
+		return fail(stderr, "either --image or --compose is required")
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fail(stderr, "encode request: %v", err)
+	}
+
+	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken)
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	status, respBody, err := client.do(http.MethodPost, "/internal/deploy", body, "application/json")
+	if err != nil {
+		return fail(stderr, "request failed: %v", err)
+	}
+	if status != http.StatusAccepted {
+		return fail(stderr, "%v", apiError(status, respBody))
+	}
+	var accepted struct {
+		JobID   string `json:"job_id"`
+		Service string `json:"service"`
+		Image   string `json:"image"`
+		Status  string `json:"status"`
+	}
+	if err := json.Unmarshal(respBody, &accepted); err != nil || accepted.JobID == "" {
+		return fail(stderr, "unexpected response from daemon: %s", strings.TrimSpace(string(respBody)))
+	}
+
+	if !*wait {
+		if *asJSON {
+			if err := printJSON(stdout, respBody); err != nil {
+				return fail(stderr, "write output: %v", err)
+			}
+			return 0
+		}
+		fmt.Fprintf(stdout, "job %s accepted for service %s\n", accepted.JobID, name)
+		return 0
+	}
+
+	if !*asJSON {
+		fmt.Fprintf(stdout, "job %s started for service %s\n", accepted.JobID, name)
+	}
+	deadline := time.Now().Add(*waitTimeout)
+	lastStep := ""
+	for {
+		j, raw, err := client.job(accepted.JobID)
+		if err != nil {
+			return fail(stderr, "poll job: %v", err)
+		}
+		if !*asJSON && j.Step != lastStep {
+			fmt.Fprintf(stdout, "  step: %s\n", j.Step)
+			lastStep = j.Step
+		}
+		switch j.Status {
+		case "succeeded":
+			if *asJSON {
+				if err := printJSON(stdout, raw); err != nil {
+					return fail(stderr, "write output: %v", err)
+				}
+			} else {
+				fmt.Fprintf(stdout, "succeeded (%s)\n", j.Step)
+			}
+			return 0
+		case "failed":
+			if *asJSON {
+				_ = printJSON(stdout, raw)
+			}
+			return fail(stderr, "deployment failed at step %s: %s", j.Step, j.Error)
+		}
+		if time.Now().After(deadline) {
+			return fail(stderr, "timed out after %s waiting for job %s (status %s at step %s)", *waitTimeout, j.ID, j.Status, j.Step)
+		}
+		time.Sleep(pollInterval)
+	}
+}
+
+// --- services ----------------------------------------------------------------
+
+func cmdServices(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("dockroll services", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath, rawURL, rawToken := addCommonFlags(fs)
+	asJSON := fs.Bool("json", false, "print raw JSON")
+
+	pos, help, err := parseFlags(fs, args)
+	if help {
+		return 0
+	}
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	if len(pos) != 0 {
+		return fail(stderr, "usage: dockroll services [--json]")
+	}
+	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken)
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	list, raw, err := client.services()
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	if *asJSON {
+		if err := printJSON(stdout, raw); err != nil {
+			return fail(stderr, "write output: %v", err)
+		}
+		return 0
+	}
+	if len(list) == 0 {
+		fmt.Fprintln(stdout, "no services")
+		return 0
+	}
+	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tIMAGE\tENDPOINT\tRUNNING\tPORT\tCANARY\tUPDATED")
+	for _, s := range list {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%ds\t%s\n",
+			s.Name,
+			dash(s.CurrentImage),
+			dash(s.Endpoint),
+			yesNo(s.Running),
+			portOrDash(s.CurrentPort),
+			s.CanarySeconds,
+			dash(s.UpdatedAt),
+		)
+	}
+	if err := tw.Flush(); err != nil {
+		return fail(stderr, "write output: %v", err)
+	}
+	return 0
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func yesNo(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "no"
+}
+
+func portOrDash(p int) string {
+	if p <= 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%d", p)
+}
+
+// --- status ------------------------------------------------------------------
+
+func cmdStatus(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("dockroll status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath, rawURL, rawToken := addCommonFlags(fs)
+	asJSON := fs.Bool("json", false, "print raw JSON")
+
+	pos, help, err := parseFlags(fs, args)
+	if help {
+		return 0
+	}
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	if len(pos) != 1 {
+		return fail(stderr, "usage: dockroll status <name> [--json]")
+	}
+	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken)
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	list, _, err := client.services()
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	var found *serviceInfo
+	for i := range list {
+		if list[i].Name == pos[0] {
+			found = &list[i]
+			break
+		}
+	}
+	if found == nil {
+		return fail(stderr, "service %q not found", pos[0])
+	}
+	if *asJSON {
+		data, err := json.Marshal(found)
+		if err != nil {
+			return fail(stderr, "encode output: %v", err)
+		}
+		if err := printJSON(stdout, data); err != nil {
+			return fail(stderr, "write output: %v", err)
+		}
+		return 0
+	}
+	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	rows := [][2]string{
+		{"name", found.Name},
+		{"current_image", found.CurrentImage},
+		{"current_container", found.CurrentContainer},
+		{"current_port", portOrDash(found.CurrentPort)},
+		{"endpoint", found.Endpoint},
+		{"running", yesNo(found.Running)},
+		{"slot", found.Slot},
+		{"slot_dir", found.SlotDir},
+		{"container_port", fmt.Sprintf("%d", found.ContainerPort)},
+		{"health_path", found.HealthPath},
+		{"workdir", found.Workdir},
+		{"canary_seconds", fmt.Sprintf("%d", found.CanarySeconds)},
+		{"weight_new", fmt.Sprintf("%d", found.WeightNew)},
+		{"weight_old", fmt.Sprintf("%d", found.WeightOld)},
+		{"stop_timeout", fmt.Sprintf("%d", found.StopTimeout)},
+		{"updated_at", found.UpdatedAt},
+	}
+	for _, r := range rows {
+		fmt.Fprintf(tw, "%s:\t%s\n", r[0], r[1])
+	}
+	if err := tw.Flush(); err != nil {
+		return fail(stderr, "write output: %v", err)
+	}
+	return 0
+}
+
+// --- job ---------------------------------------------------------------------
+
+func cmdJob(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("dockroll job", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath, rawURL, rawToken := addCommonFlags(fs)
+	asJSON := fs.Bool("json", false, "print raw JSON")
+
+	pos, help, err := parseFlags(fs, args)
+	if help {
+		return 0
+	}
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	if len(pos) != 1 {
+		return fail(stderr, "usage: dockroll job <job-id> [--json]")
+	}
+	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken)
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	j, raw, err := client.job(pos[0])
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	if *asJSON {
+		if err := printJSON(stdout, raw); err != nil {
+			return fail(stderr, "write output: %v", err)
+		}
+		return 0
+	}
+	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(tw, "job_id:\t%s\n", j.ID)
+	fmt.Fprintf(tw, "service:\t%s\n", j.Service)
+	fmt.Fprintf(tw, "image:\t%s\n", j.Image)
+	fmt.Fprintf(tw, "status:\t%s\n", j.Status)
+	fmt.Fprintf(tw, "step:\t%s\n", j.Step)
+	if j.Error != "" {
+		fmt.Fprintf(tw, "error:\t%s\n", j.Error)
+	}
+	fmt.Fprintf(tw, "created_at:\t%s\n", j.CreatedAt)
+	if j.FinishedAt != "" {
+		fmt.Fprintf(tw, "finished_at:\t%s\n", j.FinishedAt)
+	}
+	if err := tw.Flush(); err != nil {
+		return fail(stderr, "write output: %v", err)
+	}
+	return 0
+}
+
+// --- logs --------------------------------------------------------------------
+
+func cmdLogs(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("dockroll logs", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath, rawURL, rawToken := addCommonFlags(fs)
+	full := fs.Bool("full", false, "show dockroll.log (full operation log)")
+	lines := fs.Int("n", 50, "number of lines from the end (0 for all)")
+	follow := fs.Bool("f", false, "follow the log")
+
+	pos, help, err := parseFlags(fs, args)
+	if help {
+		return 0
+	}
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	if len(pos) != 1 {
+		return fail(stderr, "usage: dockroll logs <name> [--full] [-n lines] [-f]")
+	}
+	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken)
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	list, _, err := client.services()
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	var found *serviceInfo
+	for i := range list {
+		if list[i].Name == pos[0] {
+			found = &list[i]
+			break
+		}
+	}
+	if found == nil {
+		return fail(stderr, "service %q not found", pos[0])
+	}
+	if found.SlotDir == "" {
+		return fail(stderr, "service %q has no current slot directory yet", pos[0])
+	}
+	fileName := "deploy.log"
+	if *full {
+		fileName = "dockroll.log"
+	}
+	path := filepath.Join(found.SlotDir, fileName)
+	if err := tailFile(path, *lines, stdout); err != nil {
+		return fail(stderr, "%v", err)
+	}
+	if !*follow {
+		return 0
+	}
+	return followFile(path, stdout, stderr)
+}
+
+// tailFile writes the last n lines of path to w (n <= 0 means the whole file).
+func tailFile(path string, n int, w io.Writer) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	if n <= 0 {
+		_, err = w.Write(data)
+		return err
+	}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	for _, line := range lines {
+		fmt.Fprintln(w, strings.TrimSuffix(line, "\r"))
+	}
+	return nil
+}
+
+// followFile prints data appended to path until the process is interrupted.
+// A shrunk file (rotation/truncation) is read again from the start.
+func followFile(path string, stdout, stderr io.Writer) int {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	offset := fi.Size()
+	for {
+		time.Sleep(300 * time.Millisecond)
+		fi, err := os.Stat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fail(stderr, "%v", err)
+		}
+		if fi.Size() < offset {
+			offset = 0
+		}
+		if fi.Size() == offset {
+			continue
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		if _, err := f.Seek(offset, io.SeekStart); err == nil {
+			n, _ := io.Copy(stdout, f)
+			offset += n
+		}
+		_ = f.Close()
+	}
+}

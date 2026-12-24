@@ -9,9 +9,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/cuipeiyu/dockroll/internal/cli"
 	"github.com/cuipeiyu/dockroll/internal/config"
 	"github.com/cuipeiyu/dockroll/internal/deployer"
 	"github.com/cuipeiyu/dockroll/internal/docker"
@@ -23,20 +25,56 @@ import (
 var version = "dev"
 
 func main() {
-	var (
-		configPath  = flag.String("config", config.DefaultConfigPath, "config file path (optional; missing default file is ignored)")
-		listen      = flag.String("listen", "", "HTTP listen address override")
-		dbPath      = flag.String("db", "", "SQLite db path override")
-		dockerHost  = flag.String("docker-host", "", "docker daemon host override")
-		showVersion = flag.Bool("version", false, "print version and exit")
-	)
-	flag.Parse()
+	args := os.Args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "serve":
+			runServe(args[1:])
+			return
+		case "deploy", "services", "status", "job", "logs", "version", "help", "-h", "--help", "-help":
+			os.Exit(cli.Run(args, version, os.Stdin, os.Stdout, os.Stderr))
+		default:
+			if !strings.HasPrefix(args[0], "-") {
+				fmt.Fprintf(os.Stderr, "dockroll: unknown command %q\n\n", args[0])
+				cli.Usage(os.Stderr)
+				os.Exit(2)
+			}
+		}
+	}
+	runServe(args)
+}
+
+// runServe starts the daemon. Running the binary with only flags keeps the
+// original behaviour; "dockroll serve [flags]" is the explicit form.
+func runServe(args []string) {
+	fs := flag.NewFlagSet("dockroll", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "Usage: dockroll [serve] [flags]")
+		fmt.Fprintln(fs.Output())
+		fmt.Fprintln(fs.Output(), "Flags:")
+		fs.PrintDefaults()
+	}
+	configPath := fs.String("config", config.DefaultConfigPath, "config file path (optional; missing default file is ignored)")
+	listen := fs.String("listen", "", "HTTP listen address override")
+	dbPath := fs.String("db", "", "SQLite db path override")
+	dockerHost := fs.String("docker-host", "", "docker daemon host override")
+	showVersion := fs.Bool("version", false, "print version and exit")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		os.Exit(2)
+	}
 	if *showVersion {
 		fmt.Println("dockroll", version)
 		return
 	}
+	if fs.NArg() > 0 {
+		fatalf("unexpected argument %q (run \"dockroll help\" for usage)", fs.Arg(0))
+	}
 	configSet := false
-	flag.Visit(func(f *flag.Flag) {
+	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "config" {
 			configSet = true
 		}

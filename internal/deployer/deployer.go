@@ -1060,6 +1060,8 @@ type ServiceView struct {
 	WeightOld        int    `json:"weight_old"`
 	StopTimeout      int    `json:"stop_timeout"`
 	UpdatedAt        string `json:"updated_at"`
+	Slot             string `json:"slot"`
+	SlotDir          string `json:"slot_dir"`
 }
 
 func (d *Deployer) ListServices(ctx context.Context) ([]ServiceView, error) {
@@ -1104,6 +1106,10 @@ func (d *Deployer) ListServices(ctx context.Context) ([]ServiceView, error) {
 				}
 				if ref.containerPort > 0 {
 					v.ContainerPort = ref.containerPort
+				}
+				if ref.slot != "" {
+					v.Slot = ref.slot
+					v.SlotDir = d.slotDir(s.Name, ref.slot)
 				}
 			}
 		}

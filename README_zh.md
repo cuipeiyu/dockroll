@@ -102,13 +102,35 @@ upstream dockroll_api {
 - 已有文件但没有标记：部署报错，文件不动
 - 标记外自己加的 `server` 行不归 dockroll 管，不会被改写或删除
 
+## CLI
+
+同一个 `dockroll` 二进制自带管理子命令。它们通过 HTTP 访问本机守护进程（地址与 token 取自 `--config`，可用 `--url` / `--token` 覆盖，`DOCKROLL_TOKEN` 也生效），不需要 Docker 权限。参数可以写在服务名前后任意位置。
+
+```bash
+# 首次部署：传 compose 文件（--compose - 从 stdin 读）；后续部署只需 --image
+dockroll deploy api --image ghcr.io/me/api:1.2.3 --compose ./docker-compose.yml --workdir /srv/api --wait
+
+dockroll services                 # 服务表格
+dockroll status api               # 单个服务的全部生效字段
+dockroll job <job_id>             # 部署进度
+dockroll logs api                 # 当前 slot 的 deploy.log 最后 50 行
+dockroll logs api --full -n 200   # 完整操作日志（dockroll.log）
+dockroll logs api -f              # 跟随
+dockroll version
+```
+
+- `--json`（`deploy` / `services` / `status` / `job`）输出原始 API 响应
+- `--wait` 跟随到部署结束、逐步打印 step；失败或超过 `--wait-timeout`（默认 15m）时退出码为 1
+- `logs` 读的是本机磁盘上的 slot 目录，只能在能访问 `/var/lib/dockroll` 的机器上用；远程请走 SSH
+- 不带子命令（或 `dockroll serve`）仍按原方式启动守护进程
+
 ## 部署 API
 
 默认监听 `127.0.0.1:9000`。设置 `auth_token` 后需带 `Authorization: Bearer <token>` 或 `X-Dockroll-Token`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/internal/deploy` | 请求体：`name`（必填）、`image`（覆盖主服务镜像；compose 里已有可省）、`compose`（标准 compose YAML，按服务落盘，后续部署可省）、`workdir`（可选绝对路径，用于相对路径 / `.env`，默认取落盘 compose 所在目录）。返回 `202` 与 `job_id`；同一服务并发部署返回 `409` |
+| POST | `/internal/deploy` | 请求体：`name`（必填）、`image`（覆盖主服务镜像；同一次请求里带了 `compose` 且其中有镜像时可省）、`compose`（标准 compose YAML，按服务落盘，后续部署可省）、`workdir`（可选绝对路径，用于相对路径 / `.env`，默认取落盘 compose 所在目录）。返回 `202` 与 `job_id`；同一服务并发部署返回 `409` |
 | GET | `/internal/jobs/{id}` | 部署进度：`status`、`step`、`error`、时间 |
 | GET | `/internal/services` | 服务及生效配置、当前容器、端点、运行状态 |
 | GET | `/healthz` | 健康检查，返回版本 |
