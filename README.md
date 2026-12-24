@@ -9,7 +9,7 @@ English | [简体中文](README_zh.md)
 
 A zero-downtime deployment daemon for single-host Docker: takes a standard docker-compose file plus an image tag, rolls it out with a weighted canary window, then retires the old release. Runs under systemd on the host, drives Docker and docker compose directly, and manages nginx upstreams.
 
-- Single static binary, no CGO
+- Two static binaries, no CGO: `dockroll` (CLI) and `dockroll-agent` (daemon)
 - Standard docker-compose defines the service; dockroll only rewrites image, published port and labels per slot
 - Auto-detects host nginx or an nginx container and derives the upstream address scheme
 - Weighted canary window (default 120s, new:old = 9:1) with automatic rollback
@@ -35,8 +35,8 @@ A zero-downtime deployment daemon for single-host Docker: takes a standard docke
 curl -fsSL https://raw.githubusercontent.com/cuipeiyu/dockroll/main/install.sh | sudo sh
 ```
 
-- Detects OS/arch, downloads the matching release asset (`dockroll-<linux|darwin>-<amd64|arm64>`), verifies `SHA256SUMS`
-- Installs `/usr/local/bin/dockroll`, the config template (if absent), `/var/lib/dockroll`, and the `dockroll.service` unit on Linux/systemd; the service is **not started or enabled**
+- Detects OS/arch, downloads both release assets (`dockroll-<linux|darwin>-<amd64|arm64>` and `dockroll-agent-<linux|darwin>-<amd64|arm64>`), verifies `SHA256SUMS`
+- Installs `/usr/local/bin/dockroll` (CLI) and `/usr/local/bin/dockroll-agent` (daemon), the config template (if absent), `/var/lib/dockroll`, and the `dockroll.service` unit (`dockroll-agent serve`) on Linux/systemd; the service is **not started or enabled**; creates the `dockroll` system user for SSH relay sessions
 - Links `~/dockroll` in root's home to `/var/lib/dockroll/slots` so slot directories and logs are one `cd` away; skipped if something already exists at that path
 - Checks the `docker compose` plugin; prompts to install it when missing (skipped confirmation with `--force`)
 - Configures the nginx upstream include when a host nginx with `conf.d` is present, otherwise prints the line to add
@@ -104,7 +104,16 @@ upstream dockroll_api {
 
 ## CLI
 
-The same `dockroll` binary carries the management commands. They talk to the daemon over HTTP: the endpoint comes from `control_url` in the config (default `http://127.0.0.1:9000`; unset derives it from `listen`), and the token from `auth_token`; `--url` / `--token` and `DOCKROLL_URL` / `DOCKROLL_TOKEN` override both. Flags may appear before or after the service name. Remote targets (anything not loopback) must carry a token and use `https://`; plain `http://` is refused unless `allow_insecure: true` is set. The daemon applies the same rule: a non-loopback `listen` without `auth_token` refuses to start.
+`dockroll` is the CLI; `dockroll-agent` is the daemon (`serve`, plus `relay` for SSH forced-command sessions). The daemon serves the same HTTP API on `127.0.0.1:9000` and on the unix control socket `/run/dockroll/control.sock` (`control_socket`). The CLI talks to it over HTTP: the endpoint comes from `control_url` in the config (default `http://127.0.0.1:9000`; unset derives it from `listen`), and the token from `auth_token`; `--url` / `--token` and `DOCKROLL_URL` / `DOCKROLL_TOKEN` override both. Flags may appear before or after the service name. Remote targets (anything not loopback) must carry a token and use `https://`; plain `http://` is refused unless `allow_insecure: true` is set. The daemon applies the same rule: a non-loopback `listen` without `auth_token` refuses to start.
+
+Remote CI uses SSH instead of opening a TCP port. `--host user@host` starts `ssh -T user@host dockroll-agent relay`, which pipes the same HTTP API into the control socket; no shell is involved and the daemon stays loopback-only:
+
+```bash
+# on the target: add to ~dockroll/.ssh/authorized_keys
+# command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@host
+
+dockroll deploy api --image ghcr.io/me/api:$SHA --host dockroll@prod --wait
+```
 
 ```bash
 # First deploy: send the compose file (or --compose - for stdin); later deploys only need --image
@@ -116,17 +125,17 @@ dockroll job <job_id>             # progress of a deployment
 dockroll logs api                 # last 50 lines of the current slot's deploy.log
 dockroll logs api --full -n 200   # full operation log (dockroll.log)
 dockroll logs api -f              # follow
-dockroll upgrade                  # replace the binary with the latest release
+dockroll upgrade                  # replace both binaries with the latest release
 dockroll version
 ```
 
 - `--json` on `deploy` / `services` / `status` / `job` prints the raw API response
 - `--wait` follows the job, prints each step, and exits 1 when the deployment fails or `--wait-timeout` (default 15m) expires
 - `logs` reads the slot directory on the local disk, so it only works where `/var/lib/dockroll` is reachable; use SSH for remote hosts
-- `upgrade` (needs root) downloads the release binary for this platform, verifies it against `SHA256SUMS` and swaps `/usr/local/bin/dockroll` atomically; no previous copy is kept
+- `upgrade` (needs root) downloads both release binaries for this platform, verifies them against `SHA256SUMS` and swaps `/usr/local/bin/dockroll` and `/usr/local/bin/dockroll-agent` atomically; no previous copy is kept
   - deployments in progress: writes an empty `dockroll.prev` restart marker (not a backup binary). The daemon then rejects new deployments (`503`), exits once the active jobs finish, systemd restarts it on the new binary, and the new process deletes the marker on startup
   - idle service: asks on the terminal before `systemctl restart dockroll`; declining or having no terminal leaves the manual command. A leftover `dockroll.prev` is removed on every start
-- `dockroll` without a subcommand (or `dockroll serve`) starts the daemon as before
+- `dockroll serve [flags]` dispatches to `dockroll-agent serve`; `dockroll agent ...` runs the agent binary directly (plugin-style dispatch, `DOCKROLL_AGENT` overrides the path); bare `dockroll --config ...` is kept for old units and starts the agent too
 
 ## Deploy API
 
@@ -201,6 +210,7 @@ The config file is optional (`/etc/dockroll/config.yaml`); built-in defaults app
 | Key | Default | Description |
 |---|---|---|
 | `listen` | `127.0.0.1:9000` | HTTP listen address; non-loopback requires `auth_token` |
+| `control_socket` | `/run/dockroll/control.sock` | Unix socket for local CLI and SSH relay sessions; set `off` to disable |
 | `control_url` | `http://127.0.0.1:9000` | Endpoint the CLI connects to; unset derives it from `listen` on loopback. Non-loopback targets need a token and `https://` (or `allow_insecure: true`). `DOCKROLL_URL` env var works too |
 | `allow_insecure` | `false` | Allow plain `http://` to a non-loopback `control_url` (token still required) |
 | `db_path` | `/var/lib/dockroll/dockroll.db` | SQLite file; its directory also stores `compose/` and `slots/` |
@@ -235,11 +245,11 @@ Host-mode reload tries `systemctl reload nginx`, falling back to `nginx -s reloa
 
 ## Build and release
 
-Requires Go 1.26+. Pushing a `v*` tag runs `.github/workflows/release.yml`, which tests, cross-compiles and publishes a GitHub Release with `dockroll-{linux,darwin}-{amd64,arm64}` plus `SHA256SUMS`.
+Requires Go 1.26+. Pushing a `v*` tag runs `.github/workflows/release.yml`, which tests, cross-compiles and publishes a GitHub Release with `dockroll-{linux,darwin}-{amd64,arm64}`, `dockroll-agent-{linux,darwin}-{amd64,arm64}` plus `SHA256SUMS`.
 
 ```bash
-make build      # host platform -> dist/dockroll
-make release    # four targets -> dist/dockroll-{linux,darwin}-{amd64,arm64} + SHA256SUMS
+make build      # host platform -> dist/dockroll + dist/dockroll-agent
+make release    # four targets -> both binaries per platform + SHA256SUMS
 make test
 ```
 

@@ -29,20 +29,22 @@ var pollInterval = time.Second
 const usageText = `dockroll - zero-downtime deployment daemon for single-host Docker
 
 Usage:
-  dockroll [flags]                    start the daemon (same as "dockroll serve")
-  dockroll serve [flags]              start the daemon
   dockroll deploy <name> [flags]      trigger a deployment (pull, health check, canary, cut over)
   dockroll services [flags]           list services
   dockroll status <name> [flags]      show one service
   dockroll job <job-id> [flags]       show deployment progress
   dockroll logs <name> [flags]        show logs of the current slot
-  dockroll upgrade [flags]            replace the binary with the latest release, then offer to restart
+  dockroll upgrade [flags]            replace the binaries with the latest release, then offer to restart
+  dockroll serve [flags]              start the daemon (dispatches to dockroll-agent serve)
+  dockroll agent [args]               run dockroll-agent directly (plugin dispatch)
   dockroll version                    print the version
   dockroll help                       show this help
 
 Common flags (deploy/services/status/job/logs):
   --config <path>   config file (default /etc/dockroll/config.yaml); resolves the daemon URL and token
   --url <url>       daemon base URL (default: control_url from config, else http://<listen>)
+  --host <target>   run against a remote daemon over SSH (user@host); the remote
+                    dockroll-agent relay pipes HTTP to the control socket
   --token <token>   API token (default: auth_token from config or DOCKROLL_TOKEN);
                     required when the URL points at a non-loopback host
   --json            print raw JSON instead of a table (deploy/services/status/job)
@@ -89,6 +91,10 @@ func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Write
 		return cmdLogs(args[1:], stdout, stderr)
 	case "upgrade":
 		return cmdUpgrade(args[1:], version, stdout, stderr)
+	case "serve":
+		return RunAgent(append([]string{"serve"}, args[1:]...), stdin, stdout, stderr)
+	case "agent":
+		return RunAgent(args[1:], stdin, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "dockroll: unknown command %q\n\n", args[0])
 		Usage(stderr)
@@ -109,10 +115,19 @@ type apiClient struct {
 	hc    *http.Client
 }
 
-func newAPIClient(cfgPath, rawURL, rawToken string) (*apiClient, error) {
+func newAPIClient(cfgPath, rawURL, rawToken, host string) (*apiClient, error) {
 	cfg, err := config.Load(cfgPath, config.Overrides{})
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
+	}
+	token := rawToken
+	if token == "" {
+		token = cfg.AuthToken
+	}
+	if h := strings.TrimSpace(host); h != "" {
+		// SSH is the transport and the authentication; the dummy base is only
+		// used to build request URLs, the dialer ignores it.
+		return &apiClient{base: "http://dockroll.internal", token: token, hc: newSSHHTTPClient(h, os.Stderr)}, nil
 	}
 	base := strings.TrimSpace(rawURL)
 	if base == "" {
@@ -124,10 +139,6 @@ func newAPIClient(cfgPath, rawURL, rawToken string) (*apiClient, error) {
 		base = "http://" + base
 	}
 	base = strings.TrimRight(base, "/")
-	token := rawToken
-	if token == "" {
-		token = cfg.AuthToken
-	}
 	if err := config.ValidateControlURL(base, token, cfg.AllowInsecure); err != nil {
 		return nil, err
 	}
@@ -235,11 +246,12 @@ func parseFlags(fs *flag.FlagSet, args []string) (positional []string, errHelp b
 	return pos, false, nil
 }
 
-func addCommonFlags(fs *flag.FlagSet) (cfgPath, rawURL, rawToken *string) {
+func addCommonFlags(fs *flag.FlagSet) (cfgPath, rawURL, rawToken, host *string) {
 	cfgPath = fs.String("config", config.DefaultConfigPath, "config file path")
 	rawURL = fs.String("url", "", "daemon base URL")
 	rawToken = fs.String("token", "", "API token")
-	return cfgPath, rawURL, rawToken
+	host = fs.String("host", "", "remote daemon over SSH (user@host)")
+	return cfgPath, rawURL, rawToken, host
 }
 
 func fail(w io.Writer, format string, args ...any) int {
@@ -353,7 +365,7 @@ func (c *apiClient) job(id string) (*jobInfo, []byte, error) {
 func cmdDeploy(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll deploy", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath, rawURL, rawToken := addCommonFlags(fs)
+	cfgPath, rawURL, rawToken, host := addCommonFlags(fs)
 	image := fs.String("image", "", "image for the primary service")
 	composePath := fs.String("compose", "", "compose file path, or - for stdin")
 	workdir := fs.String("workdir", "", "absolute project directory")
@@ -400,7 +412,7 @@ func cmdDeploy(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return fail(stderr, "encode request: %v", err)
 	}
 
-	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken)
+	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken, *host)
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
@@ -474,7 +486,7 @@ func cmdDeploy(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 func cmdServices(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll services", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath, rawURL, rawToken := addCommonFlags(fs)
+	cfgPath, rawURL, rawToken, host := addCommonFlags(fs)
 	asJSON := fs.Bool("json", false, "print raw JSON")
 
 	pos, help, err := parseFlags(fs, args)
@@ -487,7 +499,7 @@ func cmdServices(args []string, stdout, stderr io.Writer) int {
 	if len(pos) != 0 {
 		return fail(stderr, "usage: dockroll services [--json]")
 	}
-	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken)
+	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken, *host)
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
@@ -550,7 +562,7 @@ func portOrDash(p int) string {
 func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath, rawURL, rawToken := addCommonFlags(fs)
+	cfgPath, rawURL, rawToken, host := addCommonFlags(fs)
 	asJSON := fs.Bool("json", false, "print raw JSON")
 
 	pos, help, err := parseFlags(fs, args)
@@ -563,7 +575,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	if len(pos) != 1 {
 		return fail(stderr, "usage: dockroll status <name> [--json]")
 	}
-	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken)
+	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken, *host)
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
@@ -624,7 +636,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 func cmdJob(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll job", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath, rawURL, rawToken := addCommonFlags(fs)
+	cfgPath, rawURL, rawToken, host := addCommonFlags(fs)
 	asJSON := fs.Bool("json", false, "print raw JSON")
 
 	pos, help, err := parseFlags(fs, args)
@@ -637,7 +649,7 @@ func cmdJob(args []string, stdout, stderr io.Writer) int {
 	if len(pos) != 1 {
 		return fail(stderr, "usage: dockroll job <job-id> [--json]")
 	}
-	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken)
+	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken, *host)
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
@@ -675,7 +687,7 @@ func cmdJob(args []string, stdout, stderr io.Writer) int {
 func cmdLogs(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll logs", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath, rawURL, rawToken := addCommonFlags(fs)
+	cfgPath, rawURL, rawToken, host := addCommonFlags(fs)
 	full := fs.Bool("full", false, "show dockroll.log (full operation log)")
 	lines := fs.Int("n", 50, "number of lines from the end (0 for all)")
 	follow := fs.Bool("f", false, "follow the log")
@@ -690,7 +702,7 @@ func cmdLogs(args []string, stdout, stderr io.Writer) int {
 	if len(pos) != 1 {
 		return fail(stderr, "usage: dockroll logs <name> [--full] [-n lines] [-f]")
 	}
-	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken)
+	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken, *host)
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
@@ -822,7 +834,7 @@ func cmdUpgrade(args []string, version string, stdout, stderr io.Writer) int {
 	if err := probeWritableDir(dir); err != nil {
 		return fail(stderr, "cannot write %s: %v (run with sudo: sudo dockroll upgrade)", dir, err)
 	}
-	client, err := newAPIClient(*cfgPath, *rawURL, "")
+	client, err := newAPIClient(*cfgPath, *rawURL, "", "")
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
@@ -831,6 +843,7 @@ func cmdUpgrade(args []string, version string, stdout, stderr io.Writer) int {
 		CurrentVersion: version,
 		Tag:            *target,
 		BinaryPath:     binPath,
+		AgentPath:      filepath.Join(filepath.Dir(binPath), "dockroll-agent"),
 	})
 	if err != nil {
 		return fail(stderr, "upgrade failed: %v", err)

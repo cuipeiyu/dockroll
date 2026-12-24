@@ -1,3 +1,12 @@
+// Command dockroll-agent is the server side of dockroll: the daemon that
+// drives docker/docker-compose and nginx, owns the SQLite state, and serves
+// the HTTP API on loopback plus a unix control socket.
+//
+// Subcommands:
+//
+//	dockroll-agent serve [flags]   run the daemon (default when flags are given)
+//	dockroll-agent relay [flags]   bridge stdin/stdout to the control socket (SSH forced command)
+//	dockroll-agent version
 package main
 
 import (
@@ -6,6 +15,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,7 +23,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cuipeiyu/dockroll/internal/cli"
+	"github.com/cuipeiyu/dockroll/internal/agent"
 	"github.com/cuipeiyu/dockroll/internal/config"
 	"github.com/cuipeiyu/dockroll/internal/deployer"
 	"github.com/cuipeiyu/dockroll/internal/docker"
@@ -26,22 +36,25 @@ import (
 var version = "dev"
 
 func main() {
-	// Upgrades replace the binary in place and keep no previous copy; clear
-	// a leftover backup if one exists.
-	upgrader.RemoveStalePrev(upgrader.DefaultBinaryPath)
-
 	args := os.Args[1:]
 	if len(args) > 0 {
 		switch args[0] {
 		case "serve":
 			runServe(args[1:])
 			return
-		case "deploy", "services", "status", "job", "logs", "upgrade", "version", "help", "-h", "--help", "-help":
-			os.Exit(cli.Run(args, version, os.Stdin, os.Stdout, os.Stderr))
+		case "relay":
+			runRelay(args[1:])
+			return
+		case "version", "--version", "-version":
+			fmt.Println("dockroll-agent", version)
+			return
+		case "help", "-h", "--help", "-help":
+			usage(os.Stdout)
+			return
 		default:
 			if !strings.HasPrefix(args[0], "-") {
-				fmt.Fprintf(os.Stderr, "dockroll: unknown command %q\n\n", args[0])
-				cli.Usage(os.Stderr)
+				fmt.Fprintf(os.Stderr, "dockroll-agent: unknown command %q\n\n", args[0])
+				usage(os.Stderr)
 				os.Exit(2)
 			}
 		}
@@ -49,13 +62,31 @@ func main() {
 	runServe(args)
 }
 
-// runServe starts the daemon. Running the binary with only flags keeps the
-// original behaviour; "dockroll serve [flags]" is the explicit form.
+func usage(w *os.File) {
+	fmt.Fprintln(w, `Usage:
+  dockroll-agent [serve] [flags]   run the daemon
+  dockroll-agent relay [--socket <path>]
+                                   pipe stdin/stdout to the control socket (SSH forced command)
+  dockroll-agent version           print the version
+
+Serve flags:
+  --config <path>      config file (default /etc/dockroll/config.yaml)
+  --listen <addr>      HTTP listen address override
+  --db <path>          SQLite db path override
+  --docker-host <url>  docker daemon host override
+  --version            print version and exit`)
+}
+
+// runServe starts the daemon.
 func runServe(args []string) {
-	fs := flag.NewFlagSet("dockroll", flag.ContinueOnError)
+	// Upgrades replace the binaries in place and keep no previous copy; clear
+	// a leftover restart marker if one exists.
+	upgrader.RemoveStalePrev(upgrader.DefaultBinaryPath)
+
+	fs := flag.NewFlagSet("dockroll-agent", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "Usage: dockroll [serve] [flags]")
+		fmt.Fprintln(fs.Output(), "Usage: dockroll-agent [serve] [flags]")
 		fmt.Fprintln(fs.Output())
 		fmt.Fprintln(fs.Output(), "Flags:")
 		fs.PrintDefaults()
@@ -76,7 +107,7 @@ func runServe(args []string) {
 		return
 	}
 	if fs.NArg() > 0 {
-		fatalf("unexpected argument %q (run \"dockroll help\" for usage)", fs.Arg(0))
+		fatalf("unexpected argument %q (run \"dockroll-agent help\" for usage)", fs.Arg(0))
 	}
 	configSet := false
 	fs.Visit(func(f *flag.Flag) {
@@ -165,16 +196,41 @@ func runServe(args []string) {
 
 	handler := server.New(cfg, st, dep, logger, version)
 	srv := &http.Server{
-		Addr:              cfg.Listen,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	errCh := make(chan error, 1)
+	tcpLn, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		fatalf("listen %s: %v", cfg.Listen, err)
+	}
+	errCh := make(chan error, 2)
 	go func() {
 		logger.Info("dockroll listening", "addr", cfg.Listen, "version", version, "db", cfg.DBPath)
-		errCh <- srv.ListenAndServe()
+		errCh <- srv.Serve(tcpLn)
 	}()
+
+	// The control socket is where local CLI and SSH relay sessions connect;
+	// it is optional so the daemon still runs where /run is not writable.
+	socketPath := strings.TrimSpace(cfg.ControlSocket)
+	var controlLn net.Listener
+	switch strings.ToLower(socketPath) {
+	case "", "none", "off":
+		socketPath = ""
+	default:
+		ln, serr := agent.ListenControlSocket(socketPath)
+		if serr != nil {
+			logger.Warn("control socket unavailable; SSH relay and local socket CLI disabled", "path", socketPath, "err", serr)
+		} else {
+			controlLn = ln
+			logger.Info("control socket listening", "path", socketPath)
+			go func() {
+				if e := srv.Serve(ln); e != nil && !errors.Is(e, http.ErrServerClosed) {
+					logger.Error("control socket server stopped", "err", e)
+				}
+			}()
+		}
+	}
 
 	restartCh := make(chan struct{}, 1)
 	go watchRestartMarker(ctx, dep, logger, func() {
@@ -190,6 +246,12 @@ func runServe(args []string) {
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = srv.Shutdown(sctx)
 		cancel()
+		if controlLn != nil {
+			_ = controlLn.Close()
+		}
+		if socketPath != "" {
+			_ = os.Remove(socketPath)
+		}
 	}
 	select {
 	case sig := <-sigCh:
@@ -200,8 +262,40 @@ func runServe(args []string) {
 		shutdown()
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			shutdown()
 			fatalf("http server: %v", err)
 		}
+	}
+}
+
+// runRelay bridges stdin/stdout to the daemon's control socket. It is what the
+// SSH authorized_keys forced command runs; it accepts only the socket path.
+func runRelay(args []string) {
+	fs := flag.NewFlagSet("dockroll-agent relay", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	socketFlag := fs.String("socket", "", "control socket path")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		os.Exit(2)
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "dockroll-agent relay: unexpected argument %q\n", fs.Arg(0))
+		os.Exit(2)
+	}
+	socketPath := strings.TrimSpace(*socketFlag)
+	if socketPath == "" {
+		socketPath = strings.TrimSpace(os.Getenv("DOCKROLL_CONTROL_SOCKET"))
+	}
+	if socketPath == "" {
+		socketPath = config.DefaultControlSocket
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	if err := agent.Relay(ctx, socketPath, os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "dockroll-agent relay: %v\n", err)
+		os.Exit(1)
 	}
 }
 
@@ -213,7 +307,7 @@ func fatalf(format string, args ...any) {
 // watchRestartMarker waits for the marker written by `dockroll upgrade` when
 // deployments were still running. It stops accepting new deployments (draining)
 // and triggers shutdown once the active ones finish, so systemd starts the new
-// binary. The marker is removed by RemoveStalePrev when the new process boots.
+// binaries. The marker is removed by RemoveStalePrev when the new process boots.
 func watchRestartMarker(ctx context.Context, dep *deployer.Deployer, log *slog.Logger, trigger func()) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()

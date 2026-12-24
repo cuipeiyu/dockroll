@@ -17,7 +17,8 @@ Not in scope: Kubernetes/Swarm, multi-node, image builds (`build:` is rejected),
 
 | Path | Responsibility |
 |---|---|
-| `main.go` | Subcommand dispatch (`serve` is the default; flags-only invocation starts the daemon), startup checks, reconcile, HTTP server, restart-marker watcher |
+| `cmd/dockroll` | CLI entry: subcommand dispatch, `--host` SSH transport, `serve`/`agent` plugin dispatch to `dockroll-agent` |
+| `cmd/dockroll-agent` | Daemon entry: `serve` (startup checks, reconcile, HTTP server on loopback + control socket, restart-marker watcher) and `relay` (SSH stdio to control socket) |
 | `internal/config` | Optional YAML config, defaults, flags > env > file > defaults precedence, `port_pool` parsing |
 | `internal/store` | SQLite (modernc.org/sqlite), schema and additive column migrations (`ensureColumn`), deployments/services persistence |
 | `internal/docker` | Minimal Docker Engine HTTP client over the Unix socket (no moby SDK); inspect/list/exec/logs/pull/remove |
@@ -25,10 +26,11 @@ Not in scope: Kubernetes/Swarm, multi-node, image builds (`build:` is rejected),
 | `internal/compose` | Parse/validate the compose file, select primary service, infer target port, render the per-slot compose |
 | `internal/deployer` | Deploy lifecycle, canary/rollback, teardown, reconcile, draining/active job tracking, per-deployment logs (`joblog.go`) |
 | `internal/server` | HTTP API (`/internal/deploy`, `/internal/jobs/{id}`, `/internal/services`, `/internal/active`, `/healthz`) |
-| `internal/cli` | `dockroll deploy|services|status|job|logs|upgrade|version|help`; talks to the daemon over HTTP |
-| `internal/upgrader` | Release asset download + `SHA256SUMS` verification + atomic binary replacement + restart marker helpers |
+| `internal/agent` | Stateless relay (`relay` mode) and control-socket listener helper |
+| `internal/cli` | `dockroll deploy|services|status|job|logs|upgrade|version|help`; talks to the daemon over HTTP, locally or through SSH (`--host`) |
+| `internal/upgrader` | Release asset download (both binaries) + `SHA256SUMS` verification + atomic binary replacement + restart marker helpers |
 | `install.sh` | POSIX sh installer/upgrader (English only); re-running upgrades in place |
-| `.github/workflows/release.yml` | Pushing a `v*` tag runs tests, cross-compiles 4 assets, publishes a GitHub Release + `SHA256SUMS` |
+| `.github/workflows/release.yml` | Pushing a `v*` tag runs tests, cross-compiles both binaries for 4 targets, publishes a GitHub Release + `SHA256SUMS` |
 
 ## Invariants (do not break)
 
@@ -37,7 +39,7 @@ Not in scope: Kubernetes/Swarm, multi-node, image builds (`build:` is rejected),
 3. **Compose rules.** One file; every service must use `image:` (reject `build:`), reject `network_mode`; only the primary service may declare `ports`; `${VAR}` in ports is rejected. Primary is inferred when single, otherwise requires `x-dockroll.service`. Target port comes from `x-dockroll.port` or the unique container port. Render step: override primary image, move its original host bindings to `expose`, publish only `127.0.0.1:<slot>:<target>`, strip `container_name`, inject `dockroll.*` labels, attach the nginx network when needed.
 4. **Ports.** Host-port scheme picks a free port from `port_pool` (default `"30000-50000"`) starting at a random offset, skipping reserved, Docker-bound and DB-recorded ports and requiring a successful `net.Listen` probe. Container-network scheme uses the container IP and publishes no host port.
 5. **Canary.** During `canary_seconds` (default 120) new:old weights are `weight_new:weight_old` (9:1). Health/container failures roll back (tear down new slot, restore old upstream). `SetServiceCurrent` happens only at cutover. Keep-alive/WebSocket connections are not migrated by nginx reload; document graceful close expectations instead of pretending they are drained.
-6. **Upgrade / restart marker.** `dockroll upgrade` replaces the binary atomically and never stores the previous binary. When deployments are active it writes an empty `<binary>.prev` marker (the path is a marker, not a backup): the daemon rejects new deployments with HTTP 503 (`ErrDraining`), waits for active jobs to finish, exits, systemd restarts the new binary, and startup deletes the marker (`RemoveStalePrev`). When idle it asks on `/dev/tty` before `systemctl restart dockroll`.
+6. **Upgrade / restart marker.** `dockroll upgrade` replaces both binaries (`dockroll` and `dockroll-agent`) atomically and never stores the previous binary. When deployments are active it writes an empty `<binary>.prev` marker (the path is a marker, not a backup): the daemon rejects new deployments with HTTP 503 (`ErrDraining`), waits for active jobs to finish, exits, systemd restarts the new binary, and startup deletes the marker (`RemoveStalePrev`). When idle it asks on `/dev/tty` before `systemctl restart dockroll`.
 7. **API/CLI contract.** `/internal/services` includes full effective `ServiceView` fields plus `slot` and `slot_dir`. Errors are JSON `{"error": "..."}`. Status codes: `202` accepted deploy, `409` same-service deploy busy, `503` draining, `400` validation. CLI uses `--config` (`listen`, `auth_token`) plus `--url` / `--token` overrides; flags may appear before or after positional arguments.
 8. **install.sh** is POSIX `sh`, English-only (no i18n helpers or locale detection), and must stay pipeable (`curl ... | sudo sh`). Fresh install does not start or enable the service; re-running upgrades while preserving the previous running/enabled state; creates `~root/dockroll -> /var/lib/dockroll/slots` (skips if path exists); checks/installs the docker compose plugin (prompts, `--force` skips confirmations).
 
@@ -66,4 +68,4 @@ dash -n install.sh && sh -n install.sh
 - Comments explain what/why only: no internal task IDs, no references to other projects or borrowed implementations.
 - Prefer standard library; keep new config keys optional with safe defaults. Do not silently guess ambiguous nginx/compose inputs — fail with a clear message naming the key to set.
 - Never commit secrets. `auth_token` is read from config/env/flag, not baked into images or docs.
-- Do not create git commits, tags, or pushes unless explicitly asked.
+- Do not create git tags or pushes unless explicitly asked.

@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -63,14 +65,14 @@ func TestNewAPIClientFromConfig(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte("listen: 0.0.0.0:9123\nauth_token: secret\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	c, err := newAPIClient(cfg, "", "")
+	c, err := newAPIClient(cfg, "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.base != "http://127.0.0.1:9123" || c.token != "secret" {
 		t.Fatalf("base=%q token=%q", c.base, c.token)
 	}
-	c, err = newAPIClient(cfg, "127.0.0.1:7777/", "override")
+	c, err = newAPIClient(cfg, "127.0.0.1:7777/", "override", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +371,8 @@ func TestUpgradeRestartFlow(t *testing.T) {
 	stubUpgradeHooks(t)
 	var restarted, waited bool
 	upgradeRun = func(ctx context.Context, opt upgrader.Options) (*upgrader.Result, error) {
-		if opt.CurrentVersion != "test" || opt.BinaryPath != upgradeBinaryPath || opt.Tag != "" {
+		if opt.CurrentVersion != "test" || opt.BinaryPath != upgradeBinaryPath || opt.Tag != "" ||
+			opt.AgentPath != filepath.Join(filepath.Dir(upgradeBinaryPath), "dockroll-agent") {
 			t.Errorf("unexpected options: %+v", opt)
 		}
 		return &upgrader.Result{OldVersion: "test", NewVersion: "v9.9.9", Updated: true, Path: opt.BinaryPath}, nil
@@ -601,37 +604,131 @@ func TestNewAPIClientControlURLAndRemoteGuards(t *testing.T) {
 
 	// control_url in config wins over listen.
 	cfg := cfgWith("listen: 127.0.0.1:9123\ncontrol_url: http://127.0.0.1:9555\n")
-	c, err := newAPIClient(cfg, "", "")
+	c, err := newAPIClient(cfg, "", "", "")
 	if err != nil || c.base != "http://127.0.0.1:9555" {
 		t.Fatalf("control_url: base=%q err=%v", c.base, err)
 	}
 
 	// Remote https endpoint needs a token.
 	cfg = cfgWith("control_url: https://deploy.example.com:9000\n")
-	if _, err := newAPIClient(cfg, "", ""); err == nil || !strings.Contains(err.Error(), "no token") {
+	if _, err := newAPIClient(cfg, "", "", ""); err == nil || !strings.Contains(err.Error(), "no token") {
 		t.Fatalf("https without token: %v", err)
 	}
-	c, err = newAPIClient(cfg, "", "tok")
+	c, err = newAPIClient(cfg, "", "tok", "")
 	if err != nil || c.base != "https://deploy.example.com:9000" || c.token != "tok" {
 		t.Fatalf("https with token: base=%q token=%q err=%v", c.base, c.token, err)
 	}
 
 	// Plain http to a remote host is refused unless allow_insecure is set.
 	cfg = cfgWith("control_url: http://10.0.0.5:9000\nauth_token: tok\n")
-	if _, err := newAPIClient(cfg, "", ""); err == nil || !strings.Contains(err.Error(), "refusing plain http") {
+	if _, err := newAPIClient(cfg, "", "", ""); err == nil || !strings.Contains(err.Error(), "refusing plain http") {
 		t.Fatalf("remote http: %v", err)
 	}
 	cfg = cfgWith("control_url: http://10.0.0.5:9000\nauth_token: tok\nallow_insecure: true\n")
-	c, err = newAPIClient(cfg, "", "")
+	c, err = newAPIClient(cfg, "", "", "")
 	if err != nil || c.base != "http://10.0.0.5:9000" {
 		t.Fatalf("allow_insecure: base=%q err=%v", c.base, err)
 	}
 
 	// --url override is validated the same way.
-	if _, err := newAPIClient(cfgWith(""), "http://10.0.0.5:9000", ""); err == nil || !strings.Contains(err.Error(), "no token") {
+	if _, err := newAPIClient(cfgWith(""), "http://10.0.0.5:9000", "", ""); err == nil || !strings.Contains(err.Error(), "no token") {
 		t.Fatalf("remote --url without token: %v", err)
 	}
-	if c, err := newAPIClient(cfgWith(""), "https://10.0.0.5:9000", "tok"); err != nil || c.base != "https://10.0.0.5:9000" {
+	if c, err := newAPIClient(cfgWith(""), "https://10.0.0.5:9000", "tok", ""); err != nil || c.base != "https://10.0.0.5:9000" {
 		t.Fatalf("remote --url with token: %v", err)
+	}
+}
+
+// --- SSH transport and agent dispatch ----------------------------------------
+
+func TestSSHArgsAndRemoteClient(t *testing.T) {
+	args := sshArgs("deploy@prod")
+	for _, want := range []string{"-T", "BatchMode=yes", "deploy@prod", "dockroll-agent", "relay"} {
+		found := false
+		for _, a := range args {
+			if a == want || strings.Contains(a, want) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("ssh args missing %q: %v", want, args)
+		}
+	}
+
+	// Replace ssh with an in-process pipe connected to a real HTTP handler.
+	orig := sshDial
+	defer func() { sshDial = orig }()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/services" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(fixtureServices))
+	}))
+	defer srv.Close()
+
+	sshDial = func(ctx context.Context, host string, stderr io.Writer) (net.Conn, error) {
+		client, server := net.Pipe()
+		// Bridges the pipe to the httptest server over TCP.
+		go func() {
+			up, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+			if err != nil {
+				_ = server.Close()
+				return
+			}
+			defer up.Close()
+			defer server.Close()
+			done := make(chan struct{})
+			go func() { _, _ = io.Copy(up, server); close(done) }()
+			_, _ = io.Copy(server, up)
+			<-done
+		}()
+		return client, nil
+	}
+
+	code, out, errb := runCLI(t, "", "services", "--host", "deploy@prod", "--config", "/nonexistent/config.yaml", "--token", "tok")
+	if code != 0 || errb != "" || !strings.Contains(out, "api") {
+		t.Fatalf("remote services: code=%d out=%q err=%q", code, out, errb)
+	}
+}
+
+func TestRunAgentDispatch(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "dockroll-agent")
+	body := "#!/bin/sh\necho \"agent args: $*\"\nexit 7\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKROLL_AGENT", script)
+
+	var out, errb bytes.Buffer
+	code := RunAgent([]string{"serve", "--config", "/x.yaml"}, strings.NewReader(""), &out, &errb)
+	if code != 7 || errb.String() != "" {
+		t.Fatalf("code=%d stderr=%q", code, errb.String())
+	}
+	if strings.TrimSpace(out.String()) != "agent args: serve --config /x.yaml" {
+		t.Fatalf("out=%q", out.String())
+	}
+
+	// `dockroll serve ...` and `dockroll agent ...` both dispatch to the binary.
+	out.Reset()
+	code = Run([]string{"serve", "--version"}, "test", strings.NewReader(""), &out, &errb)
+	if code != 7 || !strings.Contains(out.String(), "agent args: serve --version") {
+		t.Fatalf("serve dispatch: code=%d out=%q", code, out.String())
+	}
+	out.Reset()
+	code = Run([]string{"agent", "relay"}, "test", strings.NewReader(""), &out, &errb)
+	if code != 7 || !strings.Contains(out.String(), "agent args: relay") {
+		t.Fatalf("agent dispatch: code=%d out=%q", code, out.String())
+	}
+	t.Setenv("DOCKROLL_AGENT", filepath.Join(dir, "missing"))
+	if code := RunAgent([]string{"version"}, strings.NewReader(""), &out, &errb); code != 1 {
+		// A missing binary still reports a non-zero exit code.
+		t.Fatalf("expected failure for missing binary, got %d", code)
 	}
 }

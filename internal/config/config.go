@@ -15,6 +15,7 @@ import (
 
 type Config struct {
 	Listen        string             `yaml:"listen"`
+	ControlSocket string             `yaml:"control_socket"`
 	ControlURL    string             `yaml:"control_url"`
 	AllowInsecure bool               `yaml:"allow_insecure"`
 	DBPath        string             `yaml:"db_path"`
@@ -65,12 +66,17 @@ type Overrides struct {
 
 const DefaultConfigPath = "/etc/dockroll/config.yaml"
 
+// DefaultControlSocket is the unix socket the daemon serves the API on for
+// local CLI and SSH relay sessions.
+const DefaultControlSocket = "/run/dockroll/control.sock"
+
 func defaults() *Config {
 	return &Config{
-		Listen:     "127.0.0.1:9000",
-		DBPath:     "/var/lib/dockroll/dockroll.db",
-		DockerHost: "unix:///var/run/docker.sock",
-		PortPool:   "30000-50000",
+		Listen:        "127.0.0.1:9000",
+		ControlSocket: DefaultControlSocket,
+		DBPath:        "/var/lib/dockroll/dockroll.db",
+		DockerHost:    "unix:///var/run/docker.sock",
+		PortPool:      "30000-50000",
 		Defaults: Defaults{
 			HealthPath:    "/healthz",
 			CanarySeconds: 120,
@@ -132,6 +138,11 @@ func Load(path string, ov Overrides) (*Config, error) {
 func (c *Config) normalize() {
 	if strings.TrimSpace(c.Listen) == "" {
 		c.Listen = "127.0.0.1:9000"
+	}
+	if strings.TrimSpace(c.ControlSocket) == "" {
+		c.ControlSocket = DefaultControlSocket
+	} else {
+		c.ControlSocket = strings.TrimSpace(c.ControlSocket)
 	}
 	c.ControlURL = strings.TrimSpace(c.ControlURL)
 	if c.ControlURL == "" {

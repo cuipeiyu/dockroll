@@ -28,6 +28,7 @@ DATA_DIR="/var/lib/dockroll"
 NGINX_UPSTREAM_DIR="/etc/nginx/upstreams"
 NGINX_INCLUDE_FILE="/etc/nginx/conf.d/dockroll-upstreams.conf"
 BIN_PATH="/usr/local/bin/dockroll"
+AGENT_BIN_PATH="/usr/local/bin/dockroll-agent"
 UNIT_PATH="/etc/systemd/system/dockroll.service"
 
 # Convenience shortcut in root's home: ~root/dockroll -> $DATA_DIR/slots
@@ -127,7 +128,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
 	if [ -L "$SLOT_SHORTCUT" ] && [ "$(readlink "$SLOT_SHORTCUT" 2>/dev/null || true)" = "$SLOT_SHORTCUT_TARGET" ]; then
 		rm -f "$SLOT_SHORTCUT"
 	fi
-	rm -f "$BIN_PATH" "$NGINX_INCLUDE_FILE"
+	rm -f "$BIN_PATH" "$AGENT_BIN_PATH" "$NGINX_INCLUDE_FILE"
 	printf '%s\n' "dockroll uninstalled (kept $CONFIG_DIR and $DATA_DIR)"
 	exit 0
 fi
@@ -150,6 +151,7 @@ arm64 | aarch64) ARCH="arm64" ;;
 	;;
 esac
 ASSET="dockroll-${OS}-${ARCH}"
+AGENT_ASSET="dockroll-agent-${OS}-${ARCH}"
 
 fetch() { # fetch <url> <dest>
 	if command -v curl >/dev/null 2>&1; then
@@ -217,17 +219,30 @@ ensure_compose() {
 }
 
 # Local binary sources: --local first, then dist/ next to the script (only when
-# the script runs as a file, not piped).
-SRC=""
+# the script runs as a file, not piped). Both binaries are installed.
+CLI_SRC=""
+AGENT_SRC=""
 if [ -n "$LOCAL_BIN" ]; then
 	[ -f "$LOCAL_BIN" ] || { printf '%s\n' "Local binary not found: $LOCAL_BIN" >&2; exit 1; }
-	SRC="$LOCAL_BIN"
+	CLI_SRC="$LOCAL_BIN"
+	local_dir="$(dirname "$LOCAL_BIN")"
+	for cand in "$local_dir/$AGENT_ASSET" "$local_dir/dockroll-agent"; do
+		if [ -f "$cand" ]; then
+			AGENT_SRC="$cand"
+			break
+		fi
+	done
+	if [ -z "$AGENT_SRC" ]; then
+		printf '%s\n' "Local dockroll-agent binary not found next to $LOCAL_BIN (expected $local_dir/$AGENT_ASSET or $local_dir/dockroll-agent)" >&2
+		exit 1
+	fi
 else
 	case "$0" in
 	*/*)
 		SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-		if [ -f "$SCRIPT_DIR/dist/$ASSET" ]; then
-			SRC="$SCRIPT_DIR/dist/$ASSET"
+		if [ -f "$SCRIPT_DIR/dist/$ASSET" ] && [ -f "$SCRIPT_DIR/dist/$AGENT_ASSET" ]; then
+			CLI_SRC="$SCRIPT_DIR/dist/$ASSET"
+			AGENT_SRC="$SCRIPT_DIR/dist/$AGENT_ASSET"
 		fi
 		;;
 	esac
@@ -239,40 +254,50 @@ trap 'exit 130' INT TERM
 
 ensure_compose
 
-if [ -n "$SRC" ]; then
-	printf '%s\n' "Using local binary: $SRC"
-	install -m 0755 "$SRC" "$TMP/dockroll"
+sha256_of() { # sha256_of <file>
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | awk '{print $1}'
+	elif command -v shasum >/dev/null 2>&1; then
+		shasum -a 256 "$1" | awk '{print $1}'
+	elif command -v openssl >/dev/null 2>&1; then
+		openssl dgst -sha256 "$1" | awk '{print $NF}'
+	fi
+}
+
+if [ -n "$CLI_SRC" ]; then
+	printf '%s\n' "Using local binaries: $CLI_SRC, $AGENT_SRC"
+	install -m 0755 "$CLI_SRC" "$TMP/dockroll"
+	install -m 0755 "$AGENT_SRC" "$TMP/dockroll-agent"
 else
 	if [ "$VERSION" = "latest" ]; then
 		BASE="${RELEASES_BASE}/latest/download"
 	else
 		BASE="${RELEASES_BASE}/download/${VERSION}"
 	fi
-	printf '%s\n' "Downloading ${BASE}/${ASSET}"
-	fetch "$BASE/$ASSET" "$TMP/dockroll"
-	chmod 0755 "$TMP/dockroll"
-
-	# Verify SHA256 (skipped with a note when the release has no SHA256SUMS).
+	have_sums=0
 	if fetch "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" 2>/dev/null; then
-		want="$(awk -v a="$ASSET" '$2==a {print $1}' "$TMP/SHA256SUMS" | head -n 1)"
-		if [ -n "$want" ]; then
-			got=""
-			if command -v sha256sum >/dev/null 2>&1; then
-				got="$(sha256sum "$TMP/dockroll" | awk '{print $1}')"
-			elif command -v shasum >/dev/null 2>&1; then
-				got="$(shasum -a 256 "$TMP/dockroll" | awk '{print $1}')"
-			elif command -v openssl >/dev/null 2>&1; then
-				got="$(openssl dgst -sha256 "$TMP/dockroll" | awk '{print $NF}')"
-			fi
-			if [ -n "$got" ] && [ "$got" != "$want" ]; then
-				printf '%s\n' "SHA256 mismatch: expected $want, got $got" >&2
-				exit 1
-			fi
-			[ -n "$got" ] && printf '%s\n' "SHA256 verified"
-		fi
+		have_sums=1
 	else
 		printf '%s\n' "Note: could not fetch SHA256SUMS, skipping checksum verification" >&2
 	fi
+	for pair in "dockroll:$ASSET" "dockroll-agent:$AGENT_ASSET"; do
+		local_name="${pair%%:*}"
+		asset_name="${pair#*:}"
+		printf '%s\n' "Downloading ${BASE}/${asset_name}"
+		fetch "$BASE/$asset_name" "$TMP/$local_name"
+		chmod 0755 "$TMP/$local_name"
+		if [ "$have_sums" -eq 1 ]; then
+			want="$(awk -v a="$asset_name" '$2==a {print $1}' "$TMP/SHA256SUMS" | head -n 1)"
+			if [ -n "$want" ]; then
+				got="$(sha256_of "$TMP/$local_name")"
+				if [ -n "$got" ] && [ "$got" != "$want" ]; then
+					printf '%s\n' "SHA256 mismatch for $asset_name: expected $want, got $got" >&2
+					exit 1
+				fi
+				[ -n "$got" ] && printf '%s\n' "SHA256 verified: $asset_name"
+			fi
+		fi
+	done
 fi
 
 # --- upgrade: remember state, confirm stopping a running service ---------------
@@ -312,9 +337,10 @@ if [ "$OS" = "linux" ] && command -v systemctl >/dev/null 2>&1 && [ -f "$UNIT_PA
 	fi
 fi
 
-# --- install binary, config template, data dir --------------------------------
+# --- install binaries, config template, data dir -------------------------------
 mkdir -p "$(dirname "$BIN_PATH")"
 install -m 0755 "$TMP/dockroll" "$BIN_PATH"
+install -m 0755 "$TMP/dockroll-agent" "$AGENT_BIN_PATH"
 mkdir -p "$CONFIG_DIR" "$DATA_DIR" "$SLOT_SHORTCUT_TARGET"
 
 # Shortcut to the slot directories; leave anything already at that path alone.
@@ -328,6 +354,7 @@ if [ ! -f "$CONFIG_FILE" ]; then
 	cat >"$CONFIG_FILE" <<'YAML'
 # dockroll config. Every key is optional; the values below are the defaults.
 # listen: 127.0.0.1:9000
+# control_socket: /run/dockroll/control.sock   # local CLI + SSH relay; "off" disables
 # control_url: http://127.0.0.1:9000   # CLI endpoint; remote needs auth_token + https
 # allow_insecure: false               # permit plain http to a non-loopback control_url
 # db_path: /var/lib/dockroll/dockroll.db
@@ -354,11 +381,16 @@ YAML
 fi
 
 if [ "$OS" != "linux" ] || ! command -v systemctl >/dev/null 2>&1; then
-	printf '%s\n' "Installed $BIN_PATH (no systemd here, no service created)"
+	printf '%s\n' "Installed $BIN_PATH and $AGENT_BIN_PATH (no systemd here, no service created)"
 	echo
-	printf '%s\n' "Next step: run it manually"
-	printf '  %s --config %s\n' "$BIN_PATH" "$CONFIG_FILE"
+	printf '%s\n' "Next step: run the daemon manually"
+	printf '  %s serve --config %s\n' "$AGENT_BIN_PATH" "$CONFIG_FILE"
 	exit 0
+fi
+
+# System user for SSH relay sessions (owns the control socket group).
+if ! id -u dockroll >/dev/null 2>&1 && command -v useradd >/dev/null 2>&1; then
+	useradd --system --no-create-home --shell /usr/sbin/nologin dockroll 2>/dev/null || true
 fi
 
 # --- nginx include (best effort, falls back to notes) -------------------------
@@ -407,9 +439,11 @@ Wants=network-online.target docker.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/dockroll --config /etc/dockroll/config.yaml
+ExecStart=/usr/local/bin/dockroll-agent serve --config /etc/dockroll/config.yaml
 Restart=always
 RestartSec=2
+RuntimeDirectory=dockroll
+RuntimeDirectoryMode=0750
 
 [Install]
 WantedBy=multi-user.target
@@ -439,6 +473,7 @@ fi
 
 echo
 "$BIN_PATH" --version
+"$AGENT_BIN_PATH" --version
 if [ "$IS_UPGRADE" -eq 1 ]; then
 	if [ "$WAS_ACTIVE" = "active" ]; then
 		printf '%s\n' "Upgraded. The service was running before; it was stopped and restored to running."
@@ -467,4 +502,9 @@ cat <<EOF
    dockroll status api
    dockroll logs api                 # current slot's deploy.log; --full for the full operation log
    dockroll help                     # all subcommands
+5) Remote CI over SSH (forced command, no shell):
+   add this line to the dockroll user's authorized_keys:
+     command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@host
+   then from CI:
+     dockroll deploy api --image ghcr.io/me/api:$SHA --host dockroll@this-host --wait
 EOF

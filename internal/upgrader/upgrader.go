@@ -21,8 +21,10 @@ import (
 )
 
 const (
-	// DefaultBinaryPath is the install location written by install.sh.
+	// DefaultBinaryPath is the CLI install location written by install.sh.
 	DefaultBinaryPath = "/usr/local/bin/dockroll"
+	// DefaultAgentPath is the daemon install location written by install.sh.
+	DefaultAgentPath = "/usr/local/bin/dockroll-agent"
 	// DefaultReleasesBase is the GitHub releases URL of the project.
 	DefaultReleasesBase = "https://github.com/cuipeiyu/dockroll/releases"
 )
@@ -31,7 +33,8 @@ const (
 type Options struct {
 	CurrentVersion string       // version reported by the running binary
 	Tag            string       // explicit release tag; empty means latest
-	BinaryPath     string       // file to replace; default DefaultBinaryPath
+	BinaryPath     string       // CLI binary to replace; default DefaultBinaryPath
+	AgentPath      string       // agent binary to replace; default next to BinaryPath
 	ReleasesBase   string       // override for tests; default DefaultReleasesBase
 	GOOS, GOARCH   string       // platform override for tests; default runtime
 	HTTPClient     *http.Client // optional client for downloads
@@ -43,10 +46,20 @@ type Result struct {
 	NewVersion string
 	Updated    bool
 	Path       string
+	AgentPath  string
 }
 
-// AssetName returns the release asset name for a platform.
+// AssetName returns the CLI release asset name for a platform.
 func AssetName(goos, goarch string) (string, error) {
+	return assetName("dockroll", goos, goarch)
+}
+
+// AgentAssetName returns the agent release asset name for a platform.
+func AgentAssetName(goos, goarch string) (string, error) {
+	return assetName("dockroll-agent", goos, goarch)
+}
+
+func assetName(prefix, goos, goarch string) (string, error) {
 	switch goos {
 	case "linux", "darwin":
 	default:
@@ -57,7 +70,7 @@ func AssetName(goos, goarch string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported architecture %q (releases cover amd64 and arm64)", goarch)
 	}
-	return "dockroll-" + goos + "-" + goarch, nil
+	return prefix + "-" + goos + "-" + goarch, nil
 }
 
 // RestartMarkerPath returns the path of the zero-byte restart marker written
@@ -132,6 +145,9 @@ func Run(ctx context.Context, opt Options) (*Result, error) {
 	if opt.BinaryPath == "" {
 		opt.BinaryPath = DefaultBinaryPath
 	}
+	if opt.AgentPath == "" {
+		opt.AgentPath = filepath.Join(filepath.Dir(opt.BinaryPath), "dockroll-agent")
+	}
 	if opt.ReleasesBase == "" {
 		opt.ReleasesBase = DefaultReleasesBase
 	}
@@ -148,6 +164,10 @@ func Run(ctx context.Context, opt Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	agentAsset, err := AgentAssetName(opt.GOOS, opt.GOARCH)
+	if err != nil {
+		return nil, err
+	}
 	base := strings.TrimRight(opt.ReleasesBase, "/")
 
 	tag := strings.TrimSpace(opt.Tag)
@@ -160,7 +180,7 @@ func Run(ctx context.Context, opt Options) (*Result, error) {
 		}
 	}
 
-	res := &Result{OldVersion: opt.CurrentVersion, NewVersion: tag, Path: opt.BinaryPath}
+	res := &Result{OldVersion: opt.CurrentVersion, NewVersion: tag, Path: opt.BinaryPath, AgentPath: opt.AgentPath}
 	if opt.CurrentVersion == tag {
 		return res, nil
 	}
@@ -173,30 +193,43 @@ func Run(ctx context.Context, opt Options) (*Result, error) {
 
 	downloadBase := base + "/download/" + url.PathEscape(tag)
 	sumsURL := downloadBase + "/SHA256SUMS"
-	assetURL := downloadBase + "/" + asset
 
 	sumsBody, err := fetchSmall(ctx, opt.HTTPClient, sumsURL)
 	if err != nil {
 		return nil, fmt.Errorf("download SHA256SUMS: %w", err)
 	}
-	want := parseSums(sumsBody)[asset]
-	if want == "" {
-		return nil, fmt.Errorf("SHA256SUMS has no entry for %s", asset)
+	sums := parseSums(sumsBody)
+	targets := []struct {
+		asset string
+		dest  string
+	}{
+		{asset, opt.BinaryPath},
+		{agentAsset, opt.AgentPath},
 	}
-
-	local := filepath.Join(tmpDir, asset)
-	if err := downloadFile(ctx, opt.HTTPClient, assetURL, local); err != nil {
-		return nil, fmt.Errorf("download %s: %w", asset, err)
+	locals := make([]string, len(targets))
+	for i, t := range targets {
+		want := sums[t.asset]
+		if want == "" {
+			return nil, fmt.Errorf("SHA256SUMS has no entry for %s", t.asset)
+		}
+		local := filepath.Join(tmpDir, t.asset)
+		if err := downloadFile(ctx, opt.HTTPClient, downloadBase+"/"+t.asset, local); err != nil {
+			return nil, fmt.Errorf("download %s: %w", t.asset, err)
+		}
+		got, err := fileSHA256(local)
+		if err != nil {
+			return nil, err
+		}
+		if !strings.EqualFold(got, want) {
+			return nil, fmt.Errorf("checksum mismatch for %s: got %s, want %s", t.asset, got, want)
+		}
+		locals[i] = local
 	}
-	got, err := fileSHA256(local)
-	if err != nil {
-		return nil, err
-	}
-	if !strings.EqualFold(got, want) {
-		return nil, fmt.Errorf("checksum mismatch for %s: got %s, want %s", asset, got, want)
-	}
-	if err := replaceBinary(local, opt.BinaryPath); err != nil {
-		return nil, fmt.Errorf("replace %s: %w", opt.BinaryPath, err)
+	// Both artifacts are downloaded and verified before either is replaced.
+	for i, t := range targets {
+		if err := replaceBinary(locals[i], t.dest); err != nil {
+			return nil, fmt.Errorf("replace %s: %w", t.dest, err)
+		}
 	}
 	res.Updated = true
 	return res, nil

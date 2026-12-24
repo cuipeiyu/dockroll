@@ -9,7 +9,7 @@
 
 单机 Docker 的零停机部署守护进程：接收标准 docker-compose 配置 + 镜像 tag，按权重灰度上线，再回收旧版本。运行在宿主 systemd 下，直接驱动 Docker 与 docker compose，管理 nginx upstream。
 
-- 单个静态二进制，无 CGO
+- 两个静态二进制，无 CGO：`dockroll`（CLI）与 `dockroll-agent`（守护进程）
 - 服务由标准 docker-compose 定义，dockroll 每个 slot 只改镜像、发布端口和标签
 - 自动识别宿主 nginx 或 nginx 容器，并推导 upstream 地址方案
 - 权重观察期（默认 120s，新:旧 = 9:1），异常自动回滚
@@ -35,8 +35,8 @@
 curl -fsSL https://raw.githubusercontent.com/cuipeiyu/dockroll/main/install.sh | sudo sh
 ```
 
-- 识别系统/架构，下载对应 release 资产（`dockroll-<linux|darwin>-<amd64|arm64>`），校验 `SHA256SUMS`
-- 安装 `/usr/local/bin/dockroll`、配置模板（不存在才写）、`/var/lib/dockroll` 与 `dockroll.service`（Linux/systemd）；**不启动、不 enable**
+- 识别系统/架构，下载两个 release 资产（`dockroll-<linux|darwin>-<amd64|arm64>` 与 `dockroll-agent-<linux|darwin>-<amd64|arm64>`），校验 `SHA256SUMS`
+- 安装 `/usr/local/bin/dockroll`（CLI）与 `/usr/local/bin/dockroll-agent`（守护进程）、配置模板（不存在才写）、`/var/lib/dockroll` 与 `dockroll.service`（`dockroll-agent serve`，Linux/systemd）；**不启动、不 enable**；创建 `dockroll` 系统用户供 SSH 中继使用
 - 在 root 家目录创建 `~/dockroll` 软链指向 `/var/lib/dockroll/slots`，一步进入 slot 目录和日志；该路径已存在则跳过
 - 检查 `docker compose` 插件，缺失时询问是否安装（加 `--force` 跳过确认直接装）
 - 宿主有 nginx 且含 `conf.d` 时自动配置 upstream include，否则打印需手动添加的行
@@ -104,7 +104,16 @@ upstream dockroll_api {
 
 ## CLI
 
-同一个 `dockroll` 二进制自带管理子命令。它们通过 HTTP 访问守护进程：地址取自配置 `control_url`（默认 `http://127.0.0.1:9000`；未设置时由 `listen` 推导到回环地址），token 取自 `auth_token`；`--url` / `--token` 与 `DOCKROLL_URL` / `DOCKROLL_TOKEN` 可覆盖两者。参数可以写在服务名前后任意位置。非回环目标必须带 token 且使用 `https://`，明文 `http://` 默认拒绝（除非设置 `allow_insecure: true`）。守护进程侧规则相同：`listen` 非回环却没有 `auth_token` 时拒绝启动。
+`dockroll` 是 CLI，`dockroll-agent` 是守护进程（`serve`，以及给 SSH forced-command 会话用的 `relay`）。守护进程在 `127.0.0.1:9000` 和 Unix 控制 socket `/run/dockroll/control.sock`（`control_socket`）上提供同一套 HTTP API。CLI 通过 HTTP 访问：地址取自配置 `control_url`（默认 `http://127.0.0.1:9000`；未设置时由 `listen` 推导到回环地址），token 取自 `auth_token`；`--url` / `--token` 与 `DOCKROLL_URL` / `DOCKROLL_TOKEN` 可覆盖两者。参数可以写在服务名前后任意位置。非回环目标必须带 token 且使用 `https://`，明文 `http://` 默认拒绝（除非设置 `allow_insecure: true`）。守护进程侧规则相同：`listen` 非回环却没有 `auth_token` 时拒绝启动。
+
+远程 CI 走 SSH、不开 TCP 端口：`--host user@host` 会执行 `ssh -T user@host dockroll-agent relay`，把同一套 HTTP API 经中继管道送进控制 socket，不经过 shell，守护进程保持只监听回环：
+
+```bash
+# 目标机 ~dockroll/.ssh/authorized_keys 中加一行
+# command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@host
+
+dockroll deploy api --image ghcr.io/me/api:$SHA --host dockroll@prod --wait
+```
 
 ```bash
 # 首次部署：传 compose 文件（--compose - 从 stdin 读）；后续部署只需 --image
@@ -116,17 +125,17 @@ dockroll job <job_id>             # 部署进度
 dockroll logs api                 # 当前 slot 的 deploy.log 最后 50 行
 dockroll logs api --full -n 200   # 完整操作日志（dockroll.log）
 dockroll logs api -f              # 跟随
-dockroll upgrade                  # 用最新 release 替换二进制
+dockroll upgrade                  # 用最新 release 替换两个二进制
 dockroll version
 ```
 
 - `--json`（`deploy` / `services` / `status` / `job`）输出原始 API 响应
 - `--wait` 跟随到部署结束、逐步打印 step；失败或超过 `--wait-timeout`（默认 15m）时退出码为 1
 - `logs` 读的是本机磁盘上的 slot 目录，只能在能访问 `/var/lib/dockroll` 的机器上用；远程请走 SSH
-- `upgrade`（需要 root）下载当前平台的 release 二进制、按 `SHA256SUMS` 校验后原子替换 `/usr/local/bin/dockroll`，不留上一版副本
+- `upgrade`（需要 root）下载当前平台的两个 release 二进制、按 `SHA256SUMS` 校验后一起原子替换 `/usr/local/bin/dockroll` 与 `/usr/local/bin/dockroll-agent`，不留上一版副本
   - 有部署进行中：写入空的 `dockroll.prev` 重启标记（不是旧二进制备份）。守护进程随即拒绝新部署（`503`），等活跃任务结束后退出，systemd 用新二进制拉起，新进程启动时删除该标记
   - 服务空闲：在终端询问是否 `systemctl restart dockroll`；拒绝或无终端则只打印手动命令。每次启动都会清理残留的 `dockroll.prev`
-- 不带子命令（或 `dockroll serve`）仍按原方式启动守护进程
+- `dockroll serve [flags]` 派发给 `dockroll-agent serve`；`dockroll agent ...` 直接运行 agent 二进制（插件式派发，`DOCKROLL_AGENT` 可改路径）；旧的 `dockroll --config ...` 调用方式保留，也会启动 agent
 
 ## 部署 API
 
@@ -201,6 +210,7 @@ curl -s http://127.0.0.1:9000/internal/services
 | 配置 | 默认 | 说明 |
 |---|---|---|
 | `listen` | `127.0.0.1:9000` | HTTP 监听地址；非回环必须设置 `auth_token` |
+| `control_socket` | `/run/dockroll/control.sock` | 本机 CLI 与 SSH 中继使用的 Unix socket；设为 `off` 关闭 |
 | `control_url` | `http://127.0.0.1:9000` | CLI 连接的地址；未设置时由 `listen` 推导到回环地址。非回环目标必须带 token 且用 `https://`（或 `allow_insecure: true`）。也可用 `DOCKROLL_URL` 环境变量 |
 | `allow_insecure` | `false` | 允许 CLI 以明文 `http://` 连接非回环 `control_url`（仍需 token） |
 | `db_path` | `/var/lib/dockroll/dockroll.db` | SQLite 文件；其所在目录同时存放 `compose/` 与 `slots/` |
@@ -235,11 +245,11 @@ host 模式重载先试 `systemctl reload nginx`，退回 `nginx -s reload`；�
 
 ## 从源码构建与发布
 
-需要 Go 1.26+。推送 `v*` 标签会触发 `.github/workflows/release.yml`，测试、交叉编译并发布 GitHub Release：`dockroll-{linux,darwin}-{amd64,arm64}` 与 `SHA256SUMS`。
+需要 Go 1.26+。推送 `v*` 标签会触发 `.github/workflows/release.yml`，测试、交叉编译并发布 GitHub Release：`dockroll-{linux,darwin}-{amd64,arm64}`、`dockroll-agent-{linux,darwin}-{amd64,arm64}` 与 `SHA256SUMS`。
 
 ```bash
-make build      # 本机平台 → dist/dockroll
-make release    # 四个平台 → dist/dockroll-{linux,darwin}-{amd64,arm64} + SHA256SUMS
+make build      # 本机平台 → dist/dockroll + dist/dockroll-agent
+make release    # 四个平台 → 每平台两个二进制 + SHA256SUMS
 make test
 ```
 
