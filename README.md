@@ -7,28 +7,26 @@ English | [简体中文](README_zh.md)
 [![Go version](https://img.shields.io/github/go-mod/go-version/cuipeiyu/dockroll)](https://github.com/cuipeiyu/dockroll/blob/main/go.mod)
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20darwin-lightgrey)](https://github.com/cuipeiyu/dockroll/blob/main/.github/workflows/release.yml)
 
-A zero-downtime deployment daemon for single-host Docker: pulls images, starts new containers, health-checks them, shifts traffic by weight, cuts over, and reclaims old containers and images. Runs under systemd on the host, drives Docker directly, and manages nginx upstreams.
+A zero-downtime deployment daemon for single-host Docker: takes a standard docker-compose file plus an image tag, rolls it out with a weighted canary window, then retires the old release. Runs under systemd on the host, drives Docker and docker compose directly, and manages nginx upstreams.
 
-- Single static binary, no CGO, zero-config startup
+- Single static binary, no CGO
+- Standard docker-compose defines the service; dockroll only rewrites image, published port and labels per slot
 - Auto-detects host nginx or an nginx container and derives the upstream address scheme
 - Weighted canary window (default 120s, new:old = 9:1) with automatic rollback
-- Deployment state and history in SQLite
+- State and deployment history in SQLite
 
 ## How a deployment works
 
 `POST /internal/deploy`:
 
-1. Pull and inspect the image; if it matches the running container, succeed (idempotent)
-2. Pick a free port from `port_pool` (host-port scheme only) and start the new container
-3. Poll `http://<new endpoint><health_path>` until 2xx
-4. Write the nginx upstream (new `weight=9`, old `weight=1`), run `nginx -t` and reload; on failure the old config and container are kept
-5. Canary window (`canary_seconds`): re-check the new container; roll back if it turns unhealthy
-6. Cut over to the new container only, then `docker stop` and remove the old one
-7. Remove the old image if nothing uses it
+1. Validate the compose file (stored per service), pull the primary image; skip if image ID and compose hash already match the running container
+2. Allocate a slot (free port from `port_pool` for the host-port scheme, or a short slot id), render the slot compose: primary image overridden, its host port bindings moved to `expose`, only `127.0.0.1:<slot>:<target>` published, `container_name` removed, dockroll labels added
+3. `docker compose -p dockroll_<name>_<slot> up -d`, then poll the primary container's health endpoint until 2xx
+4. Add the new slot to the nginx upstream (`weight=9` vs old `weight=1`), `nginx -t`, reload
+5. Canary window (`canary_seconds`): re-check the new primary container; tear the new slot down and restore the old upstream if it turns unhealthy
+6. Cut over to the new slot only, reload, then `docker compose down` the old slot and prune its image
 
-State lives in SQLite; container labels (`dockroll.service`, `dockroll.port`, `dockroll.containerport`) let dockroll reconcile with Docker after a restart.
-
-> Long-lived connections (WebSocket, SSE): a reload keeps established connections and weights only affect new ones. Close them in your app on stop (e.g. a WebSocket close frame) so clients reconnect to the new container; `stop_timeout` is the hard limit.
+> Long-lived connections (WebSocket, SSE): a reload keeps established connections and weights only affect new ones. Close them in your app on stop (e.g. a WebSocket close frame) so clients reconnect to the new slot; `stop_timeout` is the hard limit.
 
 ## One-line install
 
@@ -39,12 +37,14 @@ curl -fsSL https://raw.githubusercontent.com/cuipeiyu/dockroll/main/install.sh |
 
 - Detects OS/arch, downloads the matching release asset (`dockroll-<linux|darwin>-<amd64|arm64>`), verifies `SHA256SUMS`
 - Installs `/usr/local/bin/dockroll`, the config template (if absent), `/var/lib/dockroll`, and the `dockroll.service` unit on Linux/systemd; the service is **not started or enabled**
+- Links `~/dockroll` in root's home to `/var/lib/dockroll/slots` so slot directories and logs are one `cd` away; skipped if something already exists at that path
+- Checks the `docker compose` plugin; prompts to install it when missing (skipped confirmation with `--force`)
 - Configures the nginx upstream include when a host nginx with `conf.d` is present, otherwise prints the line to add
 - Re-running upgrades: a running service is stopped after confirmation on the terminal and restored to running afterwards; a stopped one stays stopped; enabled state is unchanged
 - `--uninstall` stops and disables the service, removing the unit and binary (config and data are kept)
 - macOS: binary only
 
-Output language follows the locale (`DOCKROLL_LANG=en|zh` overrides). The script needs root (writes `/usr/local/bin`, `/etc`, the unit, reloads nginx) — always run it through `| sudo sh`; a local-file run (`sh ./install.sh`) re-executes through sudo automatically.
+Output language follows the locale (`DOCKROLL_LANG=en|zh` overrides). The script needs root (writes `/usr/local/bin`, `/etc`, the unit, reloads nginx, installs compose when asked) — always run it through `| sudo sh`.
 
 Extra options (via `sh -s --`):
 
@@ -86,7 +86,7 @@ sudo ./install.sh --local ./dist/dockroll-linux-amd64
 
 ### Upstream file ownership
 
-Each service has its own file `<upstream_dir>/<service>.conf`. dockroll only owns the `server` lines between the markers; everything else is yours and preserved byte for byte (like `USER CODE BEGIN/END`):
+Each service has its own file `<upstream_dir>/<service>.conf`. dockroll only owns the `server` lines between the markers; everything else is yours and preserved byte for byte:
 
 ```nginx
 upstream dockroll_api {
@@ -102,25 +102,68 @@ upstream dockroll_api {
 - Existing file without markers: the deploy fails and the file is left untouched
 - `server` lines you add outside the markers are never rewritten or removed by dockroll
 
-## HTTP API
+## Deploy API
 
 Listens on `127.0.0.1:9000` by default. With `auth_token` set, requests need `Authorization: Bearer <token>` or `X-Dockroll-Token`.
 
 | Method | Path | Description |
 |---|---|---|
-| POST | `/internal/deploy` | Trigger a deployment with `{"name":"api","image":"repo/api:1.2.3"}`, or `?name=&image=`. Returns `202` with a `job_id`; a concurrent deploy of the same service returns `409` |
-| GET | `/internal/jobs/{id}` | Deployment progress: `status` (queued/running/succeeded/failed), `step`, `error`, timestamps |
+| POST | `/internal/deploy` | Body: `name` (required), `image` (overrides the primary service image; optional when compose has one), `compose` (standard compose YAML; stored per service and optional on later deploys), `workdir` (optional absolute dir for relative paths / `.env`, defaults to the stored compose dir). Returns `202` with a `job_id`; a concurrent deploy of the same service returns `409` |
+| GET | `/internal/jobs/{id}` | Deployment progress: `status`, `step`, `error`, timestamps |
 | GET | `/internal/services` | Services with effective settings, current container, endpoint and running state |
 | GET | `/healthz` | Health check, returns the version |
 
 ```bash
 curl -s -X POST http://127.0.0.1:9000/internal/deploy \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"api","image":"nginx:alpine"}'
+  -H 'Content-Type: application/json' -d '{
+    "name": "api",
+    "image": "ghcr.io/me/api:1.2.3",
+    "workdir": "/srv/api",
+    "compose": "services:\n  web:\n    image: ghcr.io/me/api:1.2.3\n    ports: [\"8080:80\"]\n"
+  }'
+
+# later deploys only need the new image
+curl -s -X POST http://127.0.0.1:9000/internal/deploy \
+  -H 'Content-Type: application/json' -d '{"name":"api","image":"ghcr.io/me/api:1.2.4"}'
 
 curl -s http://127.0.0.1:9000/internal/jobs/<job_id>
 curl -s http://127.0.0.1:9000/internal/services
 ```
+
+### Compose rules
+
+- One file, every service uses `image:` (`build:` is rejected), no `network_mode`, and only the primary service may declare `ports`
+- `container_name` is removed; the primary service's host port bindings are moved to `expose` and replaced by `127.0.0.1:<slot>:<target>`
+- Primary selection: a single service is inferred; with several, set `x-dockroll.service`. Target port: `x-dockroll.port`, else the unique container port in `ports`/`expose`. Port entries with `${VAR}` are rejected
+- This block sets per-service defaults (all optional; `config.yaml` overrides win):
+
+  ```yaml
+  x-dockroll:
+    service: web
+    port: 80
+    health_path: /healthz
+    canary_seconds: 120
+    weight_new: 9
+    weight_old: 1
+    stop_timeout: 15
+  ```
+
+- Runs as its own compose project `dockroll_<name>_<slot>`; relative paths resolve against `workdir` (or the stored compose dir). Named volumes without an explicit `name:` are per-slot — use `name:`/external for persistent data, and keep stateful services out of the managed compose
+- Your own compose file is never modified, and you can still run `docker compose` yourself for other projects
+
+### Slot directory and logs
+
+Each slot is rendered to `<db dir>/slots/<name>-<slot>/docker-compose.yml` (also reachable as `~/dockroll/<name>-<slot>` for root) with a top-level `name: dockroll_<name>_<slot>`, so you can `cd` into that directory and run `docker compose ps | logs | down` directly (add `--project-directory <workdir>` if you bring it up manually, so relative paths resolve as before).
+
+The same directory is the troubleshooting dump for that deployment:
+
+| File | Content |
+|---|---|
+| `docker-compose.yml` | Rendered compose for this slot (removed when the slot is retired) |
+| `deploy.log` | Deployment log: steps, timing, routing/canary decisions, final result |
+| `dockroll.log` | Full operation log: compose commands with their complete output, every health probe, upstream writes, nginx validation/reload, errors |
+
+Logs are kept after the old slot is torn down (a later deploy reusing the same slot id starts fresh logs). A deploy that ends before a slot exists (validation/pull failure, or "already up to date") writes its logs to `slots/<name>-job-<job_id>/`.
 
 ## Configuration
 
@@ -129,32 +172,33 @@ The config file is optional (`/etc/dockroll/config.yaml`); built-in defaults app
 | Key | Default | Description |
 |---|---|---|
 | `listen` | `127.0.0.1:9000` | HTTP listen address |
-| `db_path` | `/var/lib/dockroll/dockroll.db` | SQLite file |
+| `db_path` | `/var/lib/dockroll/dockroll.db` | SQLite file; its directory also stores `compose/` and `slots/` |
 | `auth_token` | empty | API token; empty disables auth |
 | `docker_host` | `unix:///var/run/docker.sock` | `DOCKER_HOST` env var works too |
-| `port_pool` | `30000-50000` | Host port pool (host-port scheme); a random free port is picked per deploy. Ranges and comma lists |
+| `port_pool` | `30000-50000` | Host port pool (host-port scheme); a random free port is picked per deploy |
 | `nginx.mode` | `auto` | `auto` detect; or force `host` / `docker` |
 | `nginx.container` | empty | nginx container name when several exist |
 | `nginx.network` | empty | Network name when the nginx container has several |
 | `nginx.upstream_dir` | `/etc/nginx/upstreams` | Upstream conf dir, must be included by nginx |
 | `defaults.health_path` | `/healthz` | Health check path |
+| `defaults.container_port` | `0` | Fallback target port when compose does not resolve one |
 | `defaults.canary_seconds` | `120` | Canary window (0 cuts over immediately) |
 | `defaults.weight_new` / `weight_old` | `9` / `1` | Weights during the window |
-| `defaults.stop_timeout` | `15` | Graceful stop timeout for `docker stop` |
+| `defaults.stop_timeout` | `15` | Graceful stop timeout used for `compose down` |
 | `defaults.health_timeout` | `60` | Health check timeout for new containers |
 | `defaults.max_fails` / `fail_timeout` / `keepalive` | `2` / `10` / `16` | Parameters written into the upstream |
-| `services.<name>` | | Per-service overrides: `container_port`, `health_path`, `env`, `volumes`, `canary_seconds`, `weight_new`, `weight_old`, `stop_timeout` |
+| `services.<name>` | | Per-service overrides over `x-dockroll`: `container_port`, `health_path`, `canary_seconds`, `weight_new`, `weight_old`, `stop_timeout` |
 
-Service names match `^[a-z0-9][a-z0-9_-]{0,31}$` and are registered on first deploy; the `services` section only overrides defaults (env, volumes, etc.). CLI flags: `--config`, `--listen`, `--db`, `--docker-host`, `--version`.
+Service names match `^[a-z0-9][a-z0-9_-]{0,31}$`. CLI flags: `--config`, `--listen`, `--db`, `--docker-host`, `--version`.
 
 ## Auto-detection
 
 With `nginx.mode: auto`, dockroll looks for a running nginx container (image name contains `nginx`, or `nginx.container`) or a live host nginx process / systemd unit; ambiguity or nothing found fails startup.
 
-| nginx deployment | Upstream address | New container |
+| nginx deployment | Upstream address | New slot |
 |---|---|---|
-| Host process / host-network container | `127.0.0.1:<port from port_pool>` | Published with `-p 127.0.0.1:<port>:<container port>` |
-| Container on bridge / custom network | `<containerIP>:<container port>` | Joined to the same network, no host port published |
+| Host process / host-network container | `127.0.0.1:<port from port_pool>` | Primary service published on `127.0.0.1:<port>` |
+| Container on bridge / custom network | `<containerIP>:<container port>` | Primary service joined to the same network, no host port published |
 
 Host-mode reload tries `systemctl reload nginx`, falling back to `nginx -s reload`; override with `nginx.reload_command` / `nginx.validate_command`.
 
@@ -174,7 +218,7 @@ Builds are static pure-Go (`CGO_ENABLED=0`, `-trimpath`, `-tags netgo,osusergo`,
 
 - Linux only (systemd recommended for boot-time start)
 - One dockroll per nginx instance; nginx must be able to reach one of the two address schemes above
-- Needs root, or a user that can access `docker.sock` and run nginx commands
+- Needs root (or access to `docker.sock` and nginx commands) and the `docker compose` plugin
 - Single instance (SQLite single writer); no multi-node support
 
 ## License

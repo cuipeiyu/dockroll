@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS services (
   current_container TEXT NOT NULL DEFAULT '',
   current_image TEXT NOT NULL DEFAULT '',
   current_port INTEGER NOT NULL DEFAULT 0,
-  updated_at TEXT NOT NULL DEFAULT ''
+  updated_at TEXT NOT NULL DEFAULT '',
+  workdir TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS deployments (
   id TEXT PRIMARY KEY,
@@ -70,7 +71,38 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
+	if err := ensureColumn(db, "services", "workdir", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Store{db: db}, nil
+}
+
+// ensureColumn adds a column to an existing table when upgrading older DBs.
+func ensureColumn(db *sql.DB, table, column, ddl string) error {
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt any
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	_, err = db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, ddl))
+	return err
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -90,6 +122,7 @@ type Service struct {
 	CurrentImage     string
 	CurrentPort      int
 	UpdatedAt        string
+	Workdir          string
 }
 
 // ServiceConfig is the per-service override set (from config.yaml).
@@ -150,13 +183,13 @@ func (s *Store) ApplyServiceConfig(name string, c ServiceConfig) error {
 }
 
 const serviceCols = `name, image, container_port, health_path, env, volumes, canary_seconds,
-	weight_new, weight_old, stop_timeout, current_container, current_image, current_port, updated_at`
+	weight_new, weight_old, stop_timeout, current_container, current_image, current_port, updated_at, workdir`
 
 func scanService(sc interface{ Scan(...any) error }) (*Service, error) {
 	var s Service
 	var env, vols string
 	err := sc.Scan(&s.Name, &s.Image, &s.ContainerPort, &s.HealthPath, &env, &vols, &s.CanarySeconds,
-		&s.WeightNew, &s.WeightOld, &s.StopTimeout, &s.CurrentContainer, &s.CurrentImage, &s.CurrentPort, &s.UpdatedAt)
+		&s.WeightNew, &s.WeightOld, &s.StopTimeout, &s.CurrentContainer, &s.CurrentImage, &s.CurrentPort, &s.UpdatedAt, &s.Workdir)
 	if err != nil {
 		return nil, err
 	}
@@ -189,6 +222,11 @@ func (s *Store) ListServices() ([]Service, error) {
 		out = append(out, *svc)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) SetServiceWorkdir(name, dir string) error {
+	_, err := s.db.Exec(`UPDATE services SET workdir=?, updated_at=? WHERE name=?`, dir, now(), name)
+	return err
 }
 
 func (s *Store) SetServiceCurrent(name, container, image string, port int) error {

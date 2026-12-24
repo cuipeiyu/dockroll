@@ -45,14 +45,12 @@ type Nginx struct {
 }
 
 type Service struct {
-	ContainerPort int               `yaml:"container_port"`
-	HealthPath    string            `yaml:"health_path"`
-	Env           map[string]string `yaml:"env"`
-	Volumes       []string          `yaml:"volumes"`
-	CanarySeconds int               `yaml:"canary_seconds"`
-	WeightNew     int               `yaml:"weight_new"`
-	WeightOld     int               `yaml:"weight_old"`
-	StopTimeout   int               `yaml:"stop_timeout"`
+	ContainerPort int    `yaml:"container_port"`
+	HealthPath    string `yaml:"health_path"`
+	CanarySeconds int    `yaml:"canary_seconds"`
+	WeightNew     int    `yaml:"weight_new"`
+	WeightOld     int    `yaml:"weight_old"`
+	StopTimeout   int    `yaml:"stop_timeout"`
 }
 
 type Overrides struct {

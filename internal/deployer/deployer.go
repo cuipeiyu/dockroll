@@ -1,11 +1,14 @@
-// Package deployer orchestrates container deployments: pull image, start the
-// new container, wait until healthy, weight traffic towards it for a canary
-// window, then cut over, remove the old container and prune the old image.
+// Package deployer orchestrates compose-based deployments: pull the primary
+// image, render a per-slot compose file with a dockroll-allocated loopback
+// port, bring the slot up with docker compose, wait until healthy, weight
+// traffic towards it for a canary window, cut over, then tear down the old
+// slot and prune the old image.
 package deployer
 
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -13,6 +16,9 @@ import (
 	randv2 "math/rand/v2"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -20,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cuipeiyu/dockroll/internal/compose"
 	"github.com/cuipeiyu/dockroll/internal/config"
 	"github.com/cuipeiyu/dockroll/internal/docker"
 	"github.com/cuipeiyu/dockroll/internal/nginx"
@@ -30,6 +37,10 @@ const (
 	LabelService       = "dockroll.service"
 	LabelPort          = "dockroll.port"
 	LabelContainerPort = "dockroll.containerport"
+	LabelSlot          = "dockroll.slot"
+	LabelPrimary       = "dockroll.primary"
+	LabelSpecHash      = "dockroll.spechash"
+	LabelProjectDir    = "dockroll.projectdir"
 )
 
 var (
@@ -46,14 +57,25 @@ type Deployer struct {
 	dk   *docker.Client
 	ng   *nginx.Manager
 	log  *slog.Logger
-	pool []int // host port candidates from port_pool (default 30000-50000)
+	pool []int
 
 	svcLocks sync.Map // name -> *sync.Mutex
 
 	allocMu  sync.Mutex
 	reserved map[int]string
 
-	httpc *http.Client
+	httpc   *http.Client
+	dataDir string // holds compose/ (stored sources) and slots/<name>-<slot>/ (rendered compose + logs)
+}
+
+// CheckCompose verifies that the docker compose CLI is available.
+func CheckCompose(ctx context.Context) error {
+	out, err := exec.CommandContext(ctx, "docker", "compose", "version").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("docker compose CLI not available (install the Docker Compose plugin): %v: %s",
+			err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 func New(cfg *config.Config, st *store.Store, dk *docker.Client, ng *nginx.Manager, log *slog.Logger) (*Deployer, error) {
@@ -70,6 +92,12 @@ func New(cfg *config.Config, st *store.Store, dk *docker.Client, ng *nginx.Manag
 		pool:     pool,
 		reserved: map[int]string{},
 		httpc:    &http.Client{Timeout: 2 * time.Second},
+		dataDir:  filepath.Dir(cfg.DBPath),
+	}
+	for _, sub := range []string{"compose", "slots"} {
+		if err := os.MkdirAll(filepath.Join(d.dataDir, sub), 0o755); err != nil {
+			return nil, err
+		}
 	}
 	// Persist per-service overrides from config.yaml.
 	names := make([]string, 0, len(cfg.Services))
@@ -82,16 +110,9 @@ func New(cfg *config.Config, st *store.Store, dk *docker.Client, ng *nginx.Manag
 			return nil, fmt.Errorf("config: invalid service name %q", name)
 		}
 		sc := cfg.Services[name]
-		env := make([]string, 0, len(sc.Env))
-		for k, v := range sc.Env {
-			env = append(env, k+"="+v)
-		}
-		sort.Strings(env)
 		if err := st.ApplyServiceConfig(name, store.ServiceConfig{
 			ContainerPort: sc.ContainerPort,
 			HealthPath:    sc.HealthPath,
-			Env:           env,
-			Volumes:       sc.Volumes,
 			CanarySeconds: sc.CanarySeconds,
 			WeightNew:     sc.WeightNew,
 			WeightOld:     sc.WeightOld,
@@ -109,62 +130,133 @@ func (d *Deployer) svcLock(name string) *sync.Mutex {
 }
 
 func newJobID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	b, err := randHex(8)
+	if err != nil {
 		return strconv.FormatInt(time.Now().UnixNano(), 16)
 	}
-	return hex.EncodeToString(b[:])
+	return b
+}
+
+func randHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func (d *Deployer) sourcePath(name string) string {
+	return filepath.Join(d.dataDir, "compose", name+".yml")
+}
+
+func (d *Deployer) slotDir(name, slot string) string {
+	return filepath.Join(d.dataDir, "slots", name+"-"+slot)
+}
+
+func (d *Deployer) slotFile(name, slot string) string {
+	return filepath.Join(d.slotDir(name, slot), "docker-compose.yml")
+}
+
+// retireSlotDir removes the rendered compose file of a slot once its
+// containers are gone, keeping the log files for troubleshooting; an empty
+// directory is removed entirely.
+func (d *Deployer) retireSlotDir(name, slot string) {
+	dir := d.slotDir(name, slot)
+	_ = os.Remove(d.slotFile(name, slot))
+	if entries, err := os.ReadDir(dir); err == nil && len(entries) == 0 {
+		_ = os.Remove(dir)
+	}
+}
+
+func shortID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
+func projectName(name, slot string) string {
+	return "dockroll_" + name + "_" + slot
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // --- effective settings -----------------------------------------------------
 
-func (d *Deployer) effHealthPath(s *store.Service) string {
+func (d *Deployer) effHealthPath(s *store.Service, xd *compose.DockrollExt) string {
 	if s.HealthPath != "" {
 		return s.HealthPath
 	}
+	if xd != nil && xd.HealthPath != "" {
+		return xd.HealthPath
+	}
 	return d.cfg.Defaults.HealthPath
 }
-func (d *Deployer) effCanary(s *store.Service) int {
+
+func (d *Deployer) effCanary(s *store.Service, xd *compose.DockrollExt) int {
 	if s.CanarySeconds > 0 {
 		return s.CanarySeconds
 	}
+	if xd != nil && xd.CanarySeconds != nil {
+		return *xd.CanarySeconds
+	}
 	return d.cfg.Defaults.CanarySeconds
 }
-func (d *Deployer) effWeightNew(s *store.Service) int {
+
+func (d *Deployer) effWeightNew(s *store.Service, xd *compose.DockrollExt) int {
 	if s.WeightNew > 0 {
 		return s.WeightNew
 	}
+	if xd != nil && xd.WeightNew != nil && *xd.WeightNew > 0 {
+		return *xd.WeightNew
+	}
 	return d.cfg.Defaults.WeightNew
 }
-func (d *Deployer) effWeightOld(s *store.Service) int {
+
+func (d *Deployer) effWeightOld(s *store.Service, xd *compose.DockrollExt) int {
 	if s.WeightOld > 0 {
 		return s.WeightOld
 	}
+	if xd != nil && xd.WeightOld != nil && *xd.WeightOld > 0 {
+		return *xd.WeightOld
+	}
 	return d.cfg.Defaults.WeightOld
 }
-func (d *Deployer) effStopTimeout(s *store.Service) int {
+
+func (d *Deployer) effStopTimeout(s *store.Service, xd *compose.DockrollExt) int {
 	if s.StopTimeout > 0 {
 		return s.StopTimeout
 	}
+	if xd != nil && xd.StopTimeout != nil && *xd.StopTimeout > 0 {
+		return *xd.StopTimeout
+	}
 	return d.cfg.Defaults.StopTimeout
 }
-func (d *Deployer) effContainerPort(s *store.Service, img *docker.ImageInfo) int {
+
+func (d *Deployer) effTargetPort(s *store.Service, xd *compose.DockrollExt, inferred int) int {
 	if s.ContainerPort > 0 {
 		return s.ContainerPort
 	}
-	if img != nil && len(img.Config.ExposedPorts) == 1 {
-		for k := range img.Config.ExposedPorts {
-			if i := strings.Index(k, "/"); i > 0 {
-				if p, err := strconv.Atoi(k[:i]); err == nil && p > 0 {
-					return p
-				}
-			}
-		}
+	if xd != nil && xd.Port != nil && *xd.Port > 0 {
+		return *xd.Port
+	}
+	if inferred > 0 {
+		return inferred
 	}
 	if d.cfg.Defaults.ContainerPort > 0 {
 		return d.cfg.Defaults.ContainerPort
 	}
-	return 80
+	return 0
 }
 
 // --- container helpers ------------------------------------------------------
@@ -172,11 +264,14 @@ func (d *Deployer) effContainerPort(s *store.Service, img *docker.ImageInfo) int
 type containerRef struct {
 	id            string
 	running       bool
+	primary       bool
 	imageID       string
-	imageRef      string
 	containerPort int
 	hostPort      int
 	endpoint      string
+	slot          string
+	specHash      string
+	projectDir    string
 }
 
 func (d *Deployer) inspectRef(ctx context.Context, id string) (*containerRef, error) {
@@ -184,13 +279,17 @@ func (d *Deployer) inspectRef(ctx context.Context, id string) (*containerRef, er
 	if err != nil {
 		return nil, err
 	}
+	labels := ins.Config.Labels
 	ref := &containerRef{
-		id:       ins.ID,
-		running:  ins.State.Running,
-		imageID:  ins.Image,
-		imageRef: ins.Config.Image,
+		id:         ins.ID,
+		running:    ins.State.Running,
+		primary:    labels[LabelPrimary] == "true",
+		imageID:    ins.Image,
+		slot:       labels[LabelSlot],
+		specHash:   labels[LabelSpecHash],
+		projectDir: labels[LabelProjectDir],
 	}
-	if p, err := strconv.Atoi(ins.Config.Labels[LabelContainerPort]); err == nil && p > 0 {
+	if p, err := strconv.Atoi(labels[LabelContainerPort]); err == nil && p > 0 {
 		ref.containerPort = p
 	}
 	if d.ng.Kind() == nginx.AddressNetwork {
@@ -199,11 +298,11 @@ func (d *Deployer) inspectRef(ctx context.Context, id string) (*containerRef, er
 		}
 	} else {
 		port := 0
-		if p, err := strconv.Atoi(ins.Config.Labels[LabelPort]); err == nil && p > 0 {
+		if p, err := strconv.Atoi(labels[LabelPort]); err == nil && p > 0 {
 			port = p
 		}
 		if port == 0 && ref.containerPort > 0 {
-			// Fallback for containers created without the port label.
+			// Fallback read of the port binding.
 			for _, b := range ins.NetworkSettings.Ports[fmt.Sprintf("%d/tcp", ref.containerPort)] {
 				if p, err := strconv.Atoi(b.HostPort); err == nil && p > 0 {
 					port = p
@@ -282,6 +381,106 @@ func (d *Deployer) releasePort(p int) {
 	d.allocMu.Unlock()
 }
 
+// --- compose CLI ------------------------------------------------------------
+
+func shellJoin(args []string) string {
+	parts := make([]string, len(args))
+	for i, a := range args {
+		switch {
+		case a == "":
+			parts[i] = "''"
+		case strings.ContainsAny(a, " \t\n'\"\\$&|;<>()*?[]{}#~`!"):
+			parts[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		default:
+			parts[i] = a
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func (d *Deployer) runCompose(ctx context.Context, args ...string) (string, error) {
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	jl := jobLogFrom(ctx)
+	jl.op("$ docker compose %s", shellJoin(args))
+	cmd := exec.CommandContext(cctx, "docker", append([]string{"compose"}, args...)...)
+	out, err := cmd.CombinedOutput()
+	full := strings.TrimRight(string(out), "\r\n")
+	msg := strings.TrimSpace(full)
+	if len(msg) > 600 {
+		msg = msg[:600] + "..."
+	}
+	if full != "" {
+		jl.block("output", full)
+	}
+	if err != nil {
+		jl.op("command failed: %v", err)
+		return msg, fmt.Errorf("docker compose %s: %v: %s", strings.Join(args, " "), err, msg)
+	}
+	return msg, nil
+}
+
+// findPrimary locates the running primary container of a slot.
+func (d *Deployer) findPrimary(ctx context.Context, name, slot string) (*containerRef, error) {
+	cs, err := d.dk.ContainerList(ctx, true, []string{
+		LabelService + "=" + name,
+		LabelSlot + "=" + slot,
+		LabelPrimary + "=true",
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range cs {
+		if c.State != "running" {
+			continue
+		}
+		ref, err := d.inspectRef(ctx, c.ID)
+		if err == nil && ref.running && ref.endpoint != "" {
+			return ref, nil
+		}
+	}
+	return nil, fmt.Errorf("primary container for slot %s not found", slot)
+}
+
+// teardownSlot stops and removes every container of a slot, preferring
+// `docker compose down` and falling back to direct container removal.
+func (d *Deployer) teardownSlot(ctx context.Context, name, slot, projectDir string, timeout int) {
+	if slot == "" {
+		return
+	}
+	project := projectName(name, slot)
+	file := d.slotFile(name, slot)
+	opLog(ctx, "teardown slot %s (project %s)", slot, project)
+	dctx, cancel := context.WithTimeout(ctx, time.Duration(timeout+30)*time.Second)
+	defer cancel()
+	if _, err := os.Stat(file); err == nil {
+		if projectDir == "" {
+			projectDir = filepath.Join(d.dataDir, "compose")
+		}
+		args := []string{"-p", project, "-f", file, "--project-directory", projectDir, "down", "--remove-orphans"}
+		if timeout > 0 {
+			args = append(args, "-t", strconv.Itoa(timeout))
+		}
+		if _, err := d.runCompose(dctx, args...); err == nil {
+			d.retireSlotDir(name, slot)
+			return
+		} else {
+			d.log.Warn("compose down failed, falling back to container removal", "service", name, "slot", slot, "err", err)
+			opLog(ctx, "compose down failed: %v; falling back to container removal", err)
+		}
+	}
+	if cs, err := d.dk.ContainerList(dctx, true, []string{LabelService + "=" + name, LabelSlot + "=" + slot}); err == nil {
+		for _, c := range cs {
+			opLog(ctx, "remove container %s (state=%s)", shortID(c.ID), c.State)
+			if c.State == "running" {
+				_ = d.dk.ContainerStop(dctx, c.ID, timeout)
+			}
+			_ = d.dk.ContainerRemove(dctx, c.ID, true)
+		}
+	}
+	d.retireSlotDir(name, slot)
+}
+
 // --- health -----------------------------------------------------------------
 
 func (d *Deployer) healthOnce(ctx context.Context, endpoint, path string) error {
@@ -289,16 +488,20 @@ func (d *Deployer) healthOnce(ctx context.Context, endpoint, path string) error 
 		path = "/" + path
 	}
 	url := "http://" + endpoint + path
+	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
+		opLog(ctx, "GET %s -> %v", url, err)
 		return err
 	}
 	resp, err := d.httpc.Do(req)
 	if err != nil {
+		opLog(ctx, "GET %s -> error: %v (%s)", url, err, time.Since(start).Round(time.Millisecond))
 		return err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	opLog(ctx, "GET %s -> %d (%s)", url, resp.StatusCode, time.Since(start).Round(time.Millisecond))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("GET %s: status %d", url, resp.StatusCode)
 	}
@@ -322,13 +525,33 @@ func (d *Deployer) waitHealthy(ctx context.Context, endpoint, path string, timeo
 
 // --- deploy -----------------------------------------------------------------
 
-func (d *Deployer) Deploy(name, image string) (jobID string, busy bool, err error) {
+func (d *Deployer) Deploy(name, image, composeYAML, workdir string) (jobID string, busy bool, err error) {
 	if !ValidServiceName(name) {
 		return "", false, fmt.Errorf("invalid service name %q", name)
 	}
-	if !ValidImageRef(image) {
+	if image != "" && !ValidImageRef(image) {
 		return "", false, fmt.Errorf("invalid image reference %q", image)
 	}
+	composeYAML = strings.TrimSpace(composeYAML)
+	if composeYAML == "" && image == "" {
+		return "", false, fmt.Errorf("image is required when compose is not provided")
+	}
+	if workdir != "" {
+		if !filepath.IsAbs(workdir) {
+			return "", false, fmt.Errorf("workdir must be an absolute path")
+		}
+		workdir = filepath.Clean(workdir)
+	}
+	if composeYAML != "" {
+		parsed, perr := compose.Parse([]byte(composeYAML))
+		if perr != nil {
+			return "", false, perr
+		}
+		if image == "" && parsed.Image == "" {
+			return "", false, fmt.Errorf("image is empty: pass image in the request or set it on the primary service")
+		}
+	}
+
 	mu := d.svcLock(name)
 	if !mu.TryLock() {
 		return "", true, nil
@@ -336,6 +559,18 @@ func (d *Deployer) Deploy(name, image string) (jobID string, busy bool, err erro
 	if err := d.st.CreateServiceIfMissing(name); err != nil {
 		mu.Unlock()
 		return "", false, err
+	}
+	if composeYAML != "" {
+		if err := writeFileAtomic(d.sourcePath(name), []byte(composeYAML), 0o644); err != nil {
+			mu.Unlock()
+			return "", false, err
+		}
+	}
+	if workdir != "" {
+		if err := d.st.SetServiceWorkdir(name, workdir); err != nil {
+			mu.Unlock()
+			return "", false, err
+		}
 	}
 	jobID = newJobID()
 	if err := d.st.CreateDeployment(jobID, name, image); err != nil {
@@ -350,21 +585,41 @@ func (d *Deployer) Deploy(name, image string) (jobID string, busy bool, err erro
 }
 
 func (d *Deployer) runDeploy(jobID, name, image string) {
-	ctx := context.Background()
+	jl := newJobLog()
+	defer jl.close()
+	ctx := withJobLog(context.Background(), jl)
 	log := d.log.With("service", name, "job", jobID)
 
+	bound := false
+	defer func() {
+		if !bound {
+			// The deploy ended before a slot existed (validation error, pull
+			// failure, idempotent no-op): keep the logs under a job-named dir.
+			dir := filepath.Join(d.dataDir, "slots", name+"-job-"+jobID)
+			if err := jl.bind(dir); err != nil {
+				log.Warn("write deploy logs", "dir", dir, "err", err)
+			}
+		}
+	}()
+
+	stepStart := time.Now()
 	setStep := func(step string) {
+		jl.step("step: %s (+%s)", step, time.Since(stepStart).Round(time.Millisecond))
+		stepStart = time.Now()
 		_ = d.st.UpdateDeployment(jobID, "running", step, "")
 	}
 	fail := func(step string, cause error) {
 		log.Error("deploy failed", "step", step, "err", cause)
+		jl.step("finished: failed at step %q: %v", step, cause)
 		_ = d.st.FinishDeployment(jobID, "failed", step, cause.Error())
 	}
 	succeed := func(step string) {
-		log.Info("deploy succeeded", "image", image, "step", step)
+		log.Info("deploy succeeded", "step", step)
+		jl.step("finished: succeeded (%s)", step)
 		_ = d.st.FinishDeployment(jobID, "succeeded", step, "")
 	}
 
+	jl.step("job %s service=%s image=%q", jobID, name, image)
 	setStep("start")
 	svc, err := d.st.GetService(name)
 	if err != nil {
@@ -372,38 +627,86 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 		return
 	}
 
-	setStep("pull image")
-	if err := d.dk.ImagePull(ctx, image); err != nil {
-		fail("pull image", err)
+	setStep("load compose")
+	src, err := os.ReadFile(d.sourcePath(name))
+	if err != nil {
+		fail("load compose", fmt.Errorf("no compose stored for service %s; send \"compose\" in the deploy request first: %w", name, err))
+		return
+	}
+	jl.op("source compose: %s", d.sourcePath(name))
+	jl.block("source compose", string(src))
+	parsed, err := compose.Parse(src)
+	if err != nil {
+		fail("parse compose", err)
 		return
 	}
 
+	effectiveImage := image
+	if effectiveImage == "" {
+		effectiveImage = parsed.Image
+	}
+	if effectiveImage == "" {
+		fail("resolve image", fmt.Errorf("image is empty (request and compose primary image)"))
+		return
+	}
+
+	projectDir := svc.Workdir
+	if projectDir == "" {
+		projectDir = filepath.Join(d.dataDir, "compose")
+	}
+
+	xd := &parsed.Dockroll
+	targetPort := d.effTargetPort(svc, xd, parsed.TargetPort)
+	if targetPort <= 0 {
+		fail("resolve target port", fmt.Errorf("cannot determine container port: set x-dockroll.port or services.%s.container_port", name))
+		return
+	}
+	healthPath := d.effHealthPath(svc, xd)
+	healthTimeout := time.Duration(d.cfg.Defaults.HealthTimeout) * time.Second
+	weightNew := d.effWeightNew(svc, xd)
+	weightOld := d.effWeightOld(svc, xd)
+	stopTimeout := d.effStopTimeout(svc, xd)
+	canarySeconds := d.effCanary(svc, xd)
+	jl.op("settings: target_port=%d health_path=%q canary=%ds weights=%d:%d stop_timeout=%ds project_dir=%s",
+		targetPort, healthPath, canarySeconds, weightNew, weightOld, stopTimeout, projectDir)
+
+	setStep("pull image")
+	jl.op("pull image %s", effectiveImage)
+	if err := d.dk.ImagePull(ctx, effectiveImage); err != nil {
+		fail("pull image", err)
+		return
+	}
 	setStep("inspect image")
-	img, err := d.dk.ImageInspect(ctx, image)
+	img, err := d.dk.ImageInspect(ctx, effectiveImage)
 	if err != nil {
 		fail("inspect image", err)
 		return
 	}
-	containerPort := d.effContainerPort(svc, img)
-	healthPath := d.effHealthPath(svc)
-	healthTimeout := time.Duration(d.cfg.Defaults.HealthTimeout) * time.Second
-	weightNew := d.effWeightNew(svc)
-	weightOld := d.effWeightOld(svc)
-	stopTimeout := d.effStopTimeout(svc)
+	jl.op("image id=%s", img.ID)
 
-	// Locate the currently active container (source of truth: docker, verified via DB).
+	h := sha256.New()
+	_, _ = h.Write(src)
+	_, _ = h.Write([]byte("\n" + effectiveImage))
+	specHash := hex.EncodeToString(h.Sum(nil)[:8])
+	jl.op("spec hash=%s", specHash)
+
+	// Locate the currently active primary container.
 	var old *containerRef
 	if svc.CurrentContainer != "" {
 		if ref, err := d.inspectRef(ctx, svc.CurrentContainer); err == nil && ref.running && ref.endpoint != "" {
 			old = ref
+			jl.op("current: slot=%s container=%s endpoint=%s image=%s", ref.slot, shortID(ref.id), ref.endpoint, ref.imageID)
 		} else {
 			log.Warn("current container not usable", "container", svc.CurrentContainer, "err", err)
+			jl.op("current container %s not usable: %v", svc.CurrentContainer, err)
 		}
+	} else {
+		jl.op("no current container recorded")
 	}
 
-	// Idempotent: same image already serving.
-	if old != nil && old.imageID == img.ID {
-		if err := d.st.SetServiceCurrent(name, old.id, image, old.hostPort); err == nil {
+	// Idempotent: same image and same compose content already serving.
+	if old != nil && old.imageID == img.ID && old.specHash == specHash {
+		if err := d.st.SetServiceCurrent(name, old.id, effectiveImage, old.hostPort); err == nil {
 			succeed("already up to date")
 		} else {
 			fail("update service", err)
@@ -412,6 +715,7 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 	}
 
 	newPort := 0
+	slotID := ""
 	if d.ng.Kind() == nginx.AddressHostPort {
 		setStep("allocate port")
 		newPort, err = d.allocPort(ctx, name)
@@ -419,121 +723,163 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 			fail("allocate port", err)
 			return
 		}
-	}
-
-	cname := fmt.Sprintf("dockroll-%s-%d", name, time.Now().Unix())
-	labels := map[string]string{
-		LabelService:       name,
-		LabelPort:          strconv.Itoa(newPort),
-		LabelContainerPort: strconv.Itoa(containerPort),
-	}
-	spec := docker.RunSpec{
-		Name:          cname,
-		Image:         image,
-		Env:           svc.Env,
-		Labels:        labels,
-		ContainerPort: containerPort,
-		HostPort:      newPort,
-		Binds:         svc.Volumes,
-		RestartPolicy: "unless-stopped",
-	}
-	if d.ng.Kind() == nginx.AddressNetwork {
-		spec.Network = d.ng.Network()
-	}
-
-	setStep("create container")
-	newID, err := d.dk.ContainerCreate(ctx, spec)
-	if err != nil {
-		d.releasePort(newPort)
-		fail("create container", err)
-		return
-	}
-	setStep("start container")
-	if err := d.dk.ContainerStart(ctx, newID); err != nil {
-		_ = d.dk.ContainerRemove(ctx, newID, true)
-		d.releasePort(newPort)
-		fail("start container", err)
-		return
-	}
-	newRef, err := d.inspectRef(ctx, newID)
-	if err != nil || newRef.endpoint == "" {
-		d.discardContainer(newID, newPort, 5)
-		if err == nil {
-			err = fmt.Errorf("container %s has no reachable endpoint", newID)
+		slotID = strconv.Itoa(newPort)
+	} else {
+		setStep("allocate slot")
+		slotID, err = randHex(4)
+		if err != nil {
+			fail("allocate slot", err)
+			return
 		}
-		fail("inspect new container", err)
+	}
+	releaseNew := func() {
+		if newPort > 0 {
+			d.releasePort(newPort)
+			newPort = 0
+		}
+	}
+
+	project := projectName(name, slotID)
+	slotDir := d.slotDir(name, slotID)
+	slotPath := d.slotFile(name, slotID)
+	if err := os.MkdirAll(slotDir, 0o755); err != nil {
+		releaseNew()
+		fail("create slot dir", err)
+		return
+	}
+	if lerr := jl.bind(slotDir); lerr != nil {
+		log.Warn("write deploy logs", "dir", slotDir, "err", lerr)
+	} else {
+		bound = true
+	}
+	jl.step("slot=%s port=%d project=%s slot_dir=%s", slotID, newPort, project, slotDir)
+
+	network := ""
+	if d.ng.Kind() == nginx.AddressNetwork {
+		network = d.ng.Network()
+	}
+	rendered, err := compose.Render(src, compose.RenderInput{
+		SlotPort:    newPort,
+		SlotID:      slotID,
+		Service:     name,
+		Image:       effectiveImage,
+		TargetPort:  targetPort,
+		Network:     network,
+		ProjectDir:  projectDir,
+		SpecHash:    specHash,
+		ProjectName: project,
+	})
+	if err != nil {
+		releaseNew()
+		fail("render compose", err)
+		return
+	}
+	jl.op("rendered compose: %s", slotPath)
+	jl.block("rendered compose", string(rendered))
+	if err := writeFileAtomic(slotPath, rendered, 0o644); err != nil {
+		releaseNew()
+		fail("write compose", err)
 		return
 	}
 
-	// Failure after this point must stop/remove the new container.
-	discardNew := func() {
-		d.discardContainer(newID, newPort, 5)
+	setStep("compose up")
+	if out, err := d.runCompose(ctx, "-p", project, "-f", slotPath, "--project-directory", projectDir, "up", "-d", "--remove-orphans"); err != nil {
+		log.Error("compose up failed", "output", out)
+		d.teardownSlot(ctx, name, slotID, projectDir, stopTimeout)
+		releaseNew()
+		fail("compose up", err)
+		return
+	}
+
+	setStep("find primary container")
+	newRef, err := d.findPrimary(ctx, name, slotID)
+	if err != nil {
+		d.teardownSlot(ctx, name, slotID, projectDir, stopTimeout)
+		releaseNew()
+		fail("find primary container", err)
+		return
+	}
+	jl.op("primary container: id=%s endpoint=%s image=%s", shortID(newRef.id), newRef.endpoint, newRef.imageID)
+	failNew := func(step string, cause error) {
+		d.teardownSlot(ctx, name, slotID, projectDir, stopTimeout)
+		releaseNew()
+		fail(step, cause)
 	}
 
 	setStep("wait healthy")
+	healthStart := time.Now()
 	if err := d.waitHealthy(ctx, newRef.endpoint, healthPath, healthTimeout); err != nil {
-		discardNew()
-		fail("wait healthy", err)
+		failNew("wait healthy", err)
 		return
 	}
+	jl.step("healthy: http://%s%s is 2xx after %s", newRef.endpoint, healthPath, time.Since(healthStart).Round(time.Millisecond))
 
 	setStep("update upstream")
 	writeUpstream := func(servers []nginx.Server) (prev []byte, existed bool, err error) {
 		content := d.ng.RenderUpstream(name, servers, d.cfg.Defaults.Keepalive)
+		jl.op("write upstream %s:", d.ng.UpstreamPath(name))
+		jl.block("upstream content", string(content))
 		prev, existed, changed, werr := d.ng.WriteUpstream(name, content)
 		if werr != nil {
+			jl.op("write upstream failed: %v", werr)
 			return prev, existed, werr
 		}
 		if !changed {
+			jl.op("upstream file unchanged")
 			return prev, existed, nil
 		}
 		if rerr := d.ng.Reload(ctx); rerr != nil {
+			jl.op("nginx validate/reload failed: %v", rerr)
 			_ = d.ng.RestoreUpstream(name, prev, existed)
+			jl.op("restored previous upstream file")
 			return prev, existed, rerr
 		}
+		jl.op("nginx config validated (nginx -t) and reloaded")
 		return prev, existed, nil
 	}
 	restoreOldOnly := func() {
 		if old == nil {
 			return
 		}
+		jl.step("rollback: restoring upstream with old slot only")
 		if _, _, err := writeUpstream([]nginx.Server{d.mkServer(old.endpoint, weightNew)}); err != nil {
 			log.Error("rollback: restore old upstream failed", "err", err)
+			jl.op("rollback: restore old upstream failed: %v", err)
 		}
 	}
 	rollbackToOld := func(step string, cause error) {
 		restoreOldOnly()
-		discardNew()
-		fail(step, cause)
+		failNew(step, cause)
 	}
 
 	if old != nil {
+		jl.step("canary routing: new=%s weight=%d, old=%s weight=%d", newRef.endpoint, weightNew, old.endpoint, weightOld)
 		if _, _, err := writeUpstream([]nginx.Server{
 			d.mkServer(newRef.endpoint, weightNew),
 			d.mkServer(old.endpoint, weightOld),
 		}); err != nil {
-			discardNew()
-			fail("update upstream", err)
+			failNew("update upstream", err)
 			return
 		}
 	} else {
+		jl.step("routing: new=%s weight=%d", newRef.endpoint, weightNew)
 		if _, _, err := writeUpstream([]nginx.Server{d.mkServer(newRef.endpoint, weightNew)}); err != nil {
-			discardNew()
-			fail("update upstream", err)
+			failNew("update upstream", err)
 			return
 		}
 	}
 
 	// Canary window: new weight >> old weight while both are in the upstream.
 	if old != nil {
-		if canary := time.Duration(d.effCanary(svc)) * time.Second; canary > 0 {
+		if canary := time.Duration(canarySeconds) * time.Second; canary > 0 {
 			setStep("canary")
+			jl.step("canary window started: %s", canary)
 			deadline := time.Now().Add(canary)
 			for {
 				if !time.Now().Before(deadline) {
 					break
 				}
-				ins, err := d.dk.ContainerInspect(ctx, newID)
+				ins, err := d.dk.ContainerInspect(ctx, newRef.id)
 				if err != nil || !ins.State.Running {
 					rollbackToOld("canary", fmt.Errorf("new container exited during canary: %v", err))
 					return
@@ -544,6 +890,7 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 				}
 				if oi, err := d.dk.ContainerInspect(ctx, old.id); err != nil || !oi.State.Running {
 					log.Warn("old container exited during canary, cutting over early")
+					jl.step("old container exited during canary; cutting over early")
 					break
 				}
 				sleep := 2 * time.Second
@@ -555,6 +902,7 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 				}
 				time.Sleep(sleep)
 			}
+			jl.step("canary window finished")
 		}
 	}
 
@@ -563,49 +911,48 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 		rollbackToOld("cut over", err)
 		return
 	}
-	if err := d.st.SetServiceCurrent(name, newID, image, newPort); err != nil {
+	jl.step("traffic cut over to %s (container %s)", newRef.endpoint, shortID(newRef.id))
+	if err := d.st.SetServiceCurrent(name, newRef.id, effectiveImage, newPort); err != nil {
 		log.Warn("update service record failed", "err", err)
+		jl.op("update service record failed: %v", err)
 	}
 
 	if old != nil {
-		setStep("stop old container")
-		oldCtx, cancel := context.WithTimeout(context.Background(), time.Duration(stopTimeout+15)*time.Second)
-		if err := d.dk.ContainerStop(oldCtx, old.id, stopTimeout); err != nil {
-			log.Warn("stop old container failed", "container", old.id, "err", err)
+		setStep("teardown old slot")
+		if old.slot != "" {
+			d.teardownSlot(ctx, name, old.slot, old.projectDir, stopTimeout)
+		} else {
+			// Container from an older version without slot labels.
+			octx, cancel := context.WithTimeout(context.Background(), time.Duration(stopTimeout+15)*time.Second)
+			_ = d.dk.ContainerStop(octx, old.id, stopTimeout)
+			_ = d.dk.ContainerRemove(octx, old.id, true)
+			cancel()
+			jl.op("stopped and removed legacy container %s", shortID(old.id))
 		}
-		if err := d.dk.ContainerRemove(oldCtx, old.id, false); err != nil {
-			log.Warn("remove old container failed", "container", old.id, "err", err)
-		}
-		cancel()
-
 		if old.imageID != "" && old.imageID != img.ID {
 			setStep("prune old image")
 			gctx, gcancel := context.WithTimeout(context.Background(), 60*time.Second)
 			if err := d.dk.ImageRemove(gctx, old.imageID); err != nil {
 				log.Info("old image kept", "image", old.imageID, "reason", err.Error())
+				jl.op("old image %s kept: %v", old.imageID, err)
+			} else {
+				jl.op("old image %s removed", old.imageID)
 			}
 			gcancel()
 		}
 		if old.hostPort > 0 && old.hostPort != newPort {
 			d.releasePort(old.hostPort)
 		}
+		jl.step("old slot %s retired", old.slot)
 	}
 	succeed("done")
-}
-
-func (d *Deployer) discardContainer(id string, port, timeout int) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	_ = d.dk.ContainerStop(ctx, id, timeout)
-	_ = d.dk.ContainerRemove(ctx, id, true)
-	d.releasePort(port)
 }
 
 // --- reconcile on startup ---------------------------------------------------
 
 // Reconcile aligns DB state with what actually runs: interrupted jobs are
-// marked failed, orphaned containers (e.g. crash mid-canary) are removed,
-// and a lost "current" container reference is re-adopted from docker labels.
+// marked failed, orphan slots (e.g. crash mid-canary) are removed, and a lost
+// "current" container reference is re-adopted from docker labels.
 func (d *Deployer) Reconcile(ctx context.Context) {
 	if err := d.st.MarkInterruptedDeployments(); err != nil {
 		d.log.Warn("mark interrupted deployments", "err", err)
@@ -622,17 +969,17 @@ func (d *Deployer) Reconcile(ctx context.Context) {
 			d.log.Warn("reconcile: list containers", "service", s.Name, "err", err)
 			continue
 		}
-		curID := ""
+		var cur *containerRef
 		if s.CurrentContainer != "" {
-			if ins, err := d.dk.ContainerInspect(ctx, s.CurrentContainer); err == nil && ins.State.Running {
-				curID = ins.ID
+			if ref, err := d.inspectRef(ctx, s.CurrentContainer); err == nil && ref.running && ref.primary {
+				cur = ref
 			}
 		}
-		if curID == "" {
+		if cur == nil {
 			var best *docker.ContainerSummary
-			for i := range containers {
-				c := &containers[i]
-				if c.State != "running" {
+			for k := range containers {
+				c := &containers[k]
+				if c.State != "running" || c.Labels[LabelPrimary] != "true" {
 					continue
 				}
 				if best == nil || c.Created > best.Created {
@@ -641,37 +988,55 @@ func (d *Deployer) Reconcile(ctx context.Context) {
 			}
 			if best != nil {
 				if ref, err := d.inspectRef(ctx, best.ID); err == nil && ref.running {
-					curID = best.ID
-					_ = d.st.SetServiceCurrent(s.Name, curID, best.Image, ref.hostPort)
-					d.log.Info("adopted running container", "service", s.Name, "container", curID)
-					s.CurrentContainer = curID
-					s.CurrentPort = ref.hostPort
+					cur = ref
+					_ = d.st.SetServiceCurrent(s.Name, ref.id, best.Image, ref.hostPort)
+					d.log.Info("adopted running container", "service", s.Name, "container", ref.id)
 				}
 			} else if s.CurrentContainer != "" {
 				_ = d.st.SetServiceCurrent(s.Name, "", "", 0)
-				s.CurrentContainer = ""
-				s.CurrentPort = 0
+			}
+		}
+		curSlot := ""
+		if cur != nil {
+			curSlot = cur.slot
+		}
+		orphanSlots := map[string]string{} // slot -> projectDir
+		var legacy []string
+		for _, c := range containers {
+			if cur != nil && c.ID == cur.id {
+				continue
+			}
+			slot := c.Labels[LabelSlot]
+			if slot == "" {
+				legacy = append(legacy, c.ID)
+				continue
+			}
+			if slot == curSlot {
+				continue
+			}
+			if _, ok := orphanSlots[slot]; !ok {
+				orphanSlots[slot] = c.Labels[LabelProjectDir]
 			}
 		}
 		cleaned := false
-		for _, c := range containers {
-			if c.ID == curID {
-				continue
-			}
-			d.log.Info("removing orphan container", "service", s.Name, "container", c.ID)
+		for slot, pdir := range orphanSlots {
+			d.log.Info("removing orphan slot", "service", s.Name, "slot", slot)
+			d.teardownSlot(ctx, s.Name, slot, pdir, 5)
+			cleaned = true
+		}
+		for _, id := range legacy {
+			d.log.Info("removing unmanaged container", "service", s.Name, "container", id)
 			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			_ = d.dk.ContainerStop(cctx, c.ID, 5)
-			_ = d.dk.ContainerRemove(cctx, c.ID, true)
+			_ = d.dk.ContainerStop(cctx, id, 5)
+			_ = d.dk.ContainerRemove(cctx, id, true)
 			cancel()
 			cleaned = true
 		}
-		if curID != "" && cleaned {
-			if ref, err := d.inspectRef(ctx, curID); err == nil && ref.running && ref.endpoint != "" {
-				content := d.ng.RenderUpstream(s.Name, []nginx.Server{d.mkServer(ref.endpoint, d.effWeightNew(s))}, d.cfg.Defaults.Keepalive)
-				if _, _, changed, werr := d.ng.WriteUpstream(s.Name, content); werr == nil && changed {
-					if rerr := d.ng.Reload(ctx); rerr != nil {
-						d.log.Warn("reconcile: nginx reload failed", "service", s.Name, "err", rerr)
-					}
+		if cur != nil && cleaned && cur.endpoint != "" {
+			content := d.ng.RenderUpstream(s.Name, []nginx.Server{d.mkServer(cur.endpoint, d.effWeightNew(s, nil))}, d.cfg.Defaults.Keepalive)
+			if _, _, changed, werr := d.ng.WriteUpstream(s.Name, content); werr == nil && changed {
+				if rerr := d.ng.Reload(ctx); rerr != nil {
+					d.log.Warn("reconcile: nginx reload failed", "service", s.Name, "err", rerr)
 				}
 			}
 		}
@@ -681,21 +1046,20 @@ func (d *Deployer) Reconcile(ctx context.Context) {
 // --- views ------------------------------------------------------------------
 
 type ServiceView struct {
-	Name             string   `json:"name"`
-	CurrentImage     string   `json:"current_image"`
-	CurrentContainer string   `json:"current_container"`
-	CurrentPort      int      `json:"current_port"`
-	Endpoint         string   `json:"endpoint"`
-	Running          bool     `json:"running"`
-	ContainerPort    int      `json:"container_port"`
-	HealthPath       string   `json:"health_path"`
-	Env              []string `json:"env"`
-	Volumes          []string `json:"volumes"`
-	CanarySeconds    int      `json:"canary_seconds"`
-	WeightNew        int      `json:"weight_new"`
-	WeightOld        int      `json:"weight_old"`
-	StopTimeout      int      `json:"stop_timeout"`
-	UpdatedAt        string   `json:"updated_at"`
+	Name             string `json:"name"`
+	CurrentImage     string `json:"current_image"`
+	CurrentContainer string `json:"current_container"`
+	CurrentPort      int    `json:"current_port"`
+	Endpoint         string `json:"endpoint"`
+	Running          bool   `json:"running"`
+	ContainerPort    int    `json:"container_port"`
+	HealthPath       string `json:"health_path"`
+	Workdir          string `json:"workdir"`
+	CanarySeconds    int    `json:"canary_seconds"`
+	WeightNew        int    `json:"weight_new"`
+	WeightOld        int    `json:"weight_old"`
+	StopTimeout      int    `json:"stop_timeout"`
+	UpdatedAt        string `json:"updated_at"`
 }
 
 func (d *Deployer) ListServices(ctx context.Context) ([]ServiceView, error) {
@@ -706,27 +1070,30 @@ func (d *Deployer) ListServices(ctx context.Context) ([]ServiceView, error) {
 	out := make([]ServiceView, 0, len(svcs))
 	for i := range svcs {
 		s := &svcs[i]
+		var xd *compose.DockrollExt
+		inferred := 0
+		if src, rerr := os.ReadFile(d.sourcePath(s.Name)); rerr == nil {
+			if p, perr := compose.Parse(src); perr == nil {
+				xd = &p.Dockroll
+				inferred = p.TargetPort
+			}
+		}
 		v := ServiceView{
 			Name:             s.Name,
 			CurrentImage:     s.CurrentImage,
 			CurrentContainer: s.CurrentContainer,
 			CurrentPort:      s.CurrentPort,
-			ContainerPort:    s.ContainerPort,
-			HealthPath:       d.effHealthPath(s),
-			Env:              s.Env,
-			Volumes:          s.Volumes,
-			CanarySeconds:    d.effCanary(s),
-			WeightNew:        d.effWeightNew(s),
-			WeightOld:        d.effWeightOld(s),
-			StopTimeout:      d.effStopTimeout(s),
+			ContainerPort:    d.effTargetPort(s, xd, inferred),
+			HealthPath:       d.effHealthPath(s, xd),
+			Workdir:          s.Workdir,
+			CanarySeconds:    d.effCanary(s, xd),
+			WeightNew:        d.effWeightNew(s, xd),
+			WeightOld:        d.effWeightOld(s, xd),
+			StopTimeout:      d.effStopTimeout(s, xd),
 			UpdatedAt:        s.UpdatedAt,
 		}
-		if v.ContainerPort == 0 {
-			if d.cfg.Defaults.ContainerPort > 0 {
-				v.ContainerPort = d.cfg.Defaults.ContainerPort
-			} else {
-				v.ContainerPort = 80
-			}
+		if v.ContainerPort <= 0 {
+			v.ContainerPort = 80
 		}
 		if s.CurrentContainer != "" {
 			if ref, err := d.inspectRef(ctx, s.CurrentContainer); err == nil {

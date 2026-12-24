@@ -229,65 +229,6 @@ func (c *Client) ContainerList(ctx context.Context, all bool, labels []string) (
 	return out, nil
 }
 
-type RunSpec struct {
-	Name          string
-	Image         string
-	Env           []string
-	Labels        map[string]string
-	ContainerPort int
-	HostPort      int // 0: do not publish (container network plan)
-	Network       string
-	Binds         []string
-	RestartPolicy string
-}
-
-func (c *Client) ContainerCreate(ctx context.Context, spec RunSpec) (string, error) {
-	portKey := fmt.Sprintf("%d/tcp", spec.ContainerPort)
-	env := spec.Env
-	if env == nil {
-		env = []string{}
-	}
-	binds := spec.Binds
-	if binds == nil {
-		binds = []string{}
-	}
-	hostCfg := map[string]any{"Binds": binds}
-	if spec.RestartPolicy != "" {
-		hostCfg["RestartPolicy"] = map[string]any{"Name": spec.RestartPolicy}
-	}
-	if spec.HostPort > 0 {
-		hostCfg["PortBindings"] = map[string]any{
-			portKey: []map[string]string{{"HostIp": "127.0.0.1", "HostPort": strconv.Itoa(spec.HostPort)}},
-		}
-	}
-	if spec.Network != "" {
-		hostCfg["NetworkMode"] = spec.Network
-	}
-	body := map[string]any{
-		"Image":        spec.Image,
-		"Env":          env,
-		"Labels":       spec.Labels,
-		"ExposedPorts": map[string]struct{}{portKey: {}},
-		"HostConfig":   hostCfg,
-	}
-	if spec.Network != "" {
-		body["NetworkingConfig"] = map[string]any{
-			"EndpointsConfig": map[string]any{spec.Network: map[string]any{}},
-		}
-	}
-	q := url.Values{}
-	if spec.Name != "" {
-		q.Set("name", spec.Name)
-	}
-	var resp struct {
-		ID string `json:"Id"`
-	}
-	if err := c.do(ctx, http.MethodPost, "/containers/create?"+q.Encode(), body, &resp); err != nil {
-		return "", err
-	}
-	return resp.ID, nil
-}
-
 type ContainerInspect struct {
 	ID    string `json:"Id"`
 	Name  string `json:"Name"`

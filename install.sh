@@ -34,6 +34,14 @@ NGINX_INCLUDE_FILE="/etc/nginx/conf.d/dockroll-upstreams.conf"
 BIN_PATH="/usr/local/bin/dockroll"
 UNIT_PATH="/etc/systemd/system/dockroll.service"
 
+# Convenience shortcut in root's home: ~root/dockroll -> $DATA_DIR/slots
+SLOT_SHORTCUT_TARGET="${DATA_DIR}/slots"
+root_home="$(getent passwd 0 2>/dev/null | cut -d: -f6 || true)"
+if [ -z "$root_home" ]; then
+	root_home="${HOME:-/root}"
+fi
+SLOT_SHORTCUT="${root_home}/dockroll"
+
 # --- i18n --------------------------------------------------------------------
 LANG_CODE="en"
 detect_lang() {
@@ -91,7 +99,7 @@ dockroll 一键安装脚本
   --version <tag>   安装指定版本（默认就是最新版，一般无需指定）
   --local <path>    使用本地二进制文件，不下载（调试用）
   --uninstall       卸载（保留 /etc/dockroll 与 /var/lib/dockroll）
-  --force           升级时自动同意停止正在运行的服务（非交互）
+  --force           跳过交互确认（升级时停止服务、自动安装 docker compose 插件）
   -h, --help        显示本帮助
 
 环境变量:
@@ -110,7 +118,7 @@ Options:
   --version <tag>   Install a specific version (defaults to latest; usually unnecessary)
   --local <path>    Use a local binary instead of downloading (for debugging)
   --uninstall       Uninstall (keeps /etc/dockroll and /var/lib/dockroll)
-  --force           Skip confirmation when stopping a running service during upgrade (non-interactive)
+  --force           Skip interactive confirmations (stopping a service for upgrade; installing docker compose)
   -h, --help        Show this help
 
 Environment:
@@ -175,6 +183,10 @@ if [ "$UNINSTALL" -eq 1 ]; then
 		rm -f "$UNIT_PATH"
 		systemctl daemon-reload 2>/dev/null || true
 	fi
+	# Remove the shortcut only when it is our own symlink.
+	if [ -L "$SLOT_SHORTCUT" ] && [ "$(readlink "$SLOT_SHORTCUT" 2>/dev/null || true)" = "$SLOT_SHORTCUT_TARGET" ]; then
+		rm -f "$SLOT_SHORTCUT"
+	fi
 	rm -f "$BIN_PATH" "$NGINX_INCLUDE_FILE"
 	say "dockroll uninstalled (kept $CONFIG_DIR and $DATA_DIR)" "已卸载 dockroll（保留 $CONFIG_DIR 与 $DATA_DIR）"
 	exit 0
@@ -210,6 +222,69 @@ fetch() { # fetch <url> <dest>
 	fi
 }
 
+# Every deployment goes through docker compose, so make sure the plugin exists.
+ensure_compose() {
+	if ! command -v docker >/dev/null 2>&1; then
+		say_err "docker CLI not found. Install Docker Engine (with the compose plugin) first, then re-run." \
+			"未检测到 docker 命令。请先安装 Docker Engine（含 compose 插件）后重试。"
+		exit 1
+	fi
+	if docker compose version >/dev/null 2>&1; then
+		return 0
+	fi
+
+	say "dockroll deployments require the docker compose plugin, which was not found." \
+		"dockroll 的部署依赖 docker compose 插件，但当前未检测到。"
+	confirmed=0
+	if [ "$FORCE" -eq 1 ]; then
+		confirmed=1
+	elif [ -r /dev/tty ]; then
+		if [ "$LANG_CODE" = "zh" ]; then
+			printf '是否现在安装 docker compose 插件？[y/N] ' >&2
+		else
+			printf 'Install the docker compose plugin now? [y/N] ' >&2
+		fi
+		IFS= read -r ans < /dev/tty || ans=""
+		case "$ans" in
+		y | Y | yes | YES) confirmed=1 ;;
+		esac
+	else
+		say_err "No terminal to confirm. Re-run with --force, or install the plugin manually." \
+			"当前没有可交互终端。请加 --force 重新执行，或手动安装插件。"
+		exit 1
+	fi
+	if [ "$confirmed" -ne 1 ]; then
+		say_err "docker compose is required; installation aborted." "docker compose 是必需的，已中止安装。"
+		exit 1
+	fi
+	if [ "$OS" != "linux" ]; then
+		say_err "Automatic compose installation is only supported on Linux; install it with Docker Desktop or manually." \
+			"自动安装 docker compose 仅支持 Linux，请用 Docker Desktop 或手动安装。"
+		exit 1
+	fi
+
+	case "$(uname -m)" in
+	x86_64 | amd64) compose_arch=x86_64 ;;
+	aarch64 | arm64) compose_arch=aarch64 ;;
+	*)
+		say_err "Unsupported architecture for docker compose: $(uname -m)" "不支持的架构: $(uname -m)"
+		exit 1
+		;;
+	esac
+	url="https://github.com/docker/compose/releases/latest/download/docker-compose-linux-${compose_arch}"
+	say "Installing docker compose plugin: $url" "正在安装 docker compose 插件: $url"
+	plugin_dir="/usr/local/lib/docker/cli-plugins"
+	mkdir -p "$plugin_dir"
+	fetch "$url" "$TMP/docker-compose"
+	install -m 0755 "$TMP/docker-compose" "$plugin_dir/docker-compose"
+	if ! docker compose version >/dev/null 2>&1; then
+		say_err "Failed to install the docker compose plugin. Install it manually, e.g. apt-get install docker-compose-plugin" \
+			"docker compose 插件安装失败，请手动安装，例如 apt-get install docker-compose-plugin"
+		exit 1
+	fi
+	say "docker compose plugin installed." "docker compose 插件已安装。"
+}
+
 # Local binary sources: --local first, then dist/ next to the script (only when
 # the script runs as a file, not piped).
 SRC=""
@@ -230,6 +305,8 @@ fi
 TMP="$(mktemp -d)"
 trap 'cleanup' 0
 trap 'exit 130' INT TERM
+
+ensure_compose
 
 if [ -n "$SRC" ]; then
 	say "Using local binary: $SRC" "使用本地二进制: $SRC"
@@ -313,7 +390,15 @@ fi
 # --- install binary, config template, data dir --------------------------------
 mkdir -p "$(dirname "$BIN_PATH")"
 install -m 0755 "$TMP/dockroll" "$BIN_PATH"
-mkdir -p "$CONFIG_DIR" "$DATA_DIR"
+mkdir -p "$CONFIG_DIR" "$DATA_DIR" "$SLOT_SHORTCUT_TARGET"
+
+# Shortcut to the slot directories; leave anything already at that path alone.
+if [ -e "$SLOT_SHORTCUT" ] || [ -L "$SLOT_SHORTCUT" ]; then
+	:
+elif ln -s "$SLOT_SHORTCUT_TARGET" "$SLOT_SHORTCUT" 2>/dev/null; then
+	say "Slot shortcut created: $SLOT_SHORTCUT -> $SLOT_SHORTCUT_TARGET" \
+		"已创建 slot 快捷入口: $SLOT_SHORTCUT -> $SLOT_SHORTCUT_TARGET"
+fi
 
 if [ ! -f "$CONFIG_FILE" ]; then
 	cat >"$CONFIG_FILE" <<'YAML'

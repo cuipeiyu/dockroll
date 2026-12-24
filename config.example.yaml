@@ -4,7 +4,7 @@
 # Listen address (loopback only by default; proxy /internal/deploy to it via nginx)
 listen: 127.0.0.1:9000
 
-# SQLite database file
+# SQLite database file; its directory also stores compose/ and slots/
 db_path: /var/lib/dockroll/dockroll.db
 
 # API token. Empty means no auth; set it before exposing /internal/deploy publicly.
@@ -14,7 +14,7 @@ auth_token: ""
 # Docker daemon address
 docker_host: unix:///var/run/docker.sock
 
-# Host port pool (host / host-network nginx scheme only). Unset -> "30000-50000";
+# Host port pool (used by the host / host-network nginx scheme only). Unset -> "30000-50000";
 # one free port is picked randomly per deploy. Supports ranges and comma lists.
 port_pool: "30000-50000"
 
@@ -33,30 +33,28 @@ nginx:
 
 defaults:
   health_path: /healthz
-  # Container listen port; 0 takes the image's single EXPOSE port, otherwise 80
+  # Fallback target container port when the compose file does not resolve one
   container_port: 0
   # Weighted canary window (seconds): old and new coexist, new:old = weight_new : weight_old
   canary_seconds: 120
   weight_new: 9
   weight_old: 1
-  # Graceful stop timeout for "docker stop" (seconds)
+  # Graceful stop timeout used for "docker compose down" (seconds)
   stop_timeout: 15
-  # Health check timeout for the new container (seconds)
+  # Health check timeout for the new slot (seconds)
   health_timeout: 60
   # Passive health-check parameters written into the upstream
   max_fails: 2
   fail_timeout: 10
   keepalive: 16
 
-# Per-service overrides (optional; a first deploy works with just name + image)
+# Per-service overrides (optional; the service itself is defined by the compose
+# file sent with the deploy request, overrides win over x-dockroll in compose).
 services:
   api:
     container_port: 80
     health_path: /healthz
-    env:
-      TZ: Asia/Shanghai
-    volumes:
-      - /srv/api/data:/data
     # canary_seconds: 60
     # weight_new: 19
     # weight_old: 1
+    # stop_timeout: 20

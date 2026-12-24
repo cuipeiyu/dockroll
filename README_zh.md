@@ -7,9 +7,10 @@
 [![Go version](https://img.shields.io/github/go-mod/go-version/cuipeiyu/dockroll)](https://github.com/cuipeiyu/dockroll/blob/main/go.mod)
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20darwin-lightgrey)](https://github.com/cuipeiyu/dockroll/blob/main/.github/workflows/release.yml)
 
-单机 Docker 的零停机部署守护进程：拉镜像、起新容器、健康检查、权重灰度、切流、回收旧容器与旧镜像。运行在宿主 systemd 下，直接驱动 Docker，管理 nginx upstream。
+单机 Docker 的零停机部署守护进程：接收标准 docker-compose 配置 + 镜像 tag，按权重灰度上线，再回收旧版本。运行在宿主 systemd 下，直接驱动 Docker 与 docker compose，管理 nginx upstream。
 
-- 单个静态二进制，无 CGO，零配置启动
+- 单个静态二进制，无 CGO
+- 服务由标准 docker-compose 定义，dockroll 每个 slot 只改镜像、发布端口和标签
 - 自动识别宿主 nginx 或 nginx 容器，并推导 upstream 地址方案
 - 权重观察期（默认 120s，新:旧 = 9:1），异常自动回滚
 - 状态与部署历史存 SQLite
@@ -18,17 +19,14 @@
 
 `POST /internal/deploy`：
 
-1. 拉取并 inspect 镜像，与现役容器相同则直接成功（幂等）
-2. 从 `port_pool`（默认 `30000-50000`，随机取空闲端口；仅 host 端口方案）取端口并启动新容器
-3. 轮询 `http://<新端点><health_path>` 直到 2xx
-4. 写 nginx upstream（新 `weight=9`、旧 `weight=1`），`nginx -t` 后重载；失败保留旧配置与旧容器
-5. 观察期（`canary_seconds`）：复查新容器，不健康则回滚
-6. 切到仅新容器，`docker stop` 并移除旧容器
-7. 删除不再被使用的旧镜像
+1. 校验 compose（按服务落盘），拉取主服务镜像；镜像 ID 与 compose 哈希都未变则跳过
+2. 分配 slot（host 端口方案从 `port_pool` 随机取空闲端口，网络方案取短随机 id），渲染 slot compose：覆盖主服务镜像、原宿主端口绑定转 `expose`、只发布 `127.0.0.1:<slot>:<target>`、去掉 `container_name`、注入 dockroll 标签
+3. `docker compose -p dockroll_<name>_<slot> up -d`，然后轮询主容器健康端点直到 2xx
+4. 把新 slot 加入 nginx upstream（新 `weight=9` 对旧 `weight=1`），`nginx -t` 后重载
+5. 观察期（`canary_seconds`）：复查新主容器；不健康则销毁新 slot 并恢复旧 upstream
+6. 切到仅新 slot，重载，`docker compose down` 旧 slot 并清理旧镜像
 
-状态存 SQLite；容器标签（`dockroll.service`、`dockroll.port`、`dockroll.containerport`）用于重启后与 Docker 实际状态对齐。
-
-> 长连接（WebSocket、SSE）：重载不断开已有连接，权重只影响新连接。旧连接在停止时由应用自行优雅关闭（如发 WebSocket close 帧）让客户端重连到新容器；`stop_timeout` 是硬上限。
+> 长连接（WebSocket、SSE）：重载不断开已有连接，权重只影响新连接。旧连接在停止时由应用自行优雅关闭（如发 WebSocket close 帧）让客户端重连到新 slot；`stop_timeout` 是硬上限。
 
 ## 一键安装
 
@@ -39,12 +37,14 @@ curl -fsSL https://raw.githubusercontent.com/cuipeiyu/dockroll/main/install.sh |
 
 - 识别系统/架构，下载对应 release 资产（`dockroll-<linux|darwin>-<amd64|arm64>`），校验 `SHA256SUMS`
 - 安装 `/usr/local/bin/dockroll`、配置模板（不存在才写）、`/var/lib/dockroll` 与 `dockroll.service`（Linux/systemd）；**不启动、不 enable**
+- 在 root 家目录创建 `~/dockroll` 软链指向 `/var/lib/dockroll/slots`，一步进入 slot 目录和日志；该路径已存在则跳过
+- 检查 `docker compose` 插件，缺失时询问是否安装（加 `--force` 跳过确认直接装）
 - 宿主有 nginx 且含 `conf.d` 时自动配置 upstream include，否则打印需手动添加的行
 - 重跑即升级：运行中的服务经终端确认后停止，升级完恢复运行；未运行的保持停止；自启状态不变
 - `--uninstall` 停用并移除 unit 与二进制（保留配置与数据）
 - macOS：只安装二进制
 
-输出语言随 locale（`DOCKROLL_LANG=en|zh` 可覆盖）。脚本需要 root（写 `/usr/local/bin`、`/etc`、unit 并重载 nginx），统一用 `| sudo sh`；本地文件方式执行会自动通过 sudo 提权。
+输出语言随 locale（`DOCKROLL_LANG=en|zh` 可覆盖）。脚本需要 root（写 `/usr/local/bin`、`/etc`、unit，重载 nginx，并在确认后安装 compose），统一用 `| sudo sh`。
 
 其他选项（`sh -s --`）：
 
@@ -86,7 +86,7 @@ sudo ./install.sh --local ./dist/dockroll-linux-amd64
 
 ### upstream 文件归属
 
-每个服务一份 `<upstream_dir>/<service>.conf`。dockroll 只管两条标记之间的 `server` 行，其余内容逐字节保留（类似 `USER CODE BEGIN/END`）：
+每个服务一份 `<upstream_dir>/<service>.conf`。dockroll 只管两条标记之间的 `server` 行，其余内容逐字节保留：
 
 ```nginx
 upstream dockroll_api {
@@ -102,25 +102,68 @@ upstream dockroll_api {
 - 已有文件但没有标记：部署报错，文件不动
 - 标记外自己加的 `server` 行不归 dockroll 管，不会被改写或删除
 
-## HTTP API
+## 部署 API
 
 默认监听 `127.0.0.1:9000`。设置 `auth_token` 后需带 `Authorization: Bearer <token>` 或 `X-Dockroll-Token`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/internal/deploy` | 触发部署，`{"name":"api","image":"repo/api:1.2.3"}`，也接受 `?name=&image=`；返回 `202` 与 `job_id`，同一服务并发部署返回 `409` |
-| GET | `/internal/jobs/{id}` | 部署进度：`status`（queued/running/succeeded/failed）、`step`、`error`、时间 |
+| POST | `/internal/deploy` | 请求体：`name`（必填）、`image`（覆盖主服务镜像；compose 里已有可省）、`compose`（标准 compose YAML，按服务落盘，后续部署可省）、`workdir`（可选绝对路径，用于相对路径 / `.env`，默认取落盘 compose 所在目录）。返回 `202` 与 `job_id`；同一服务并发部署返回 `409` |
+| GET | `/internal/jobs/{id}` | 部署进度：`status`、`step`、`error`、时间 |
 | GET | `/internal/services` | 服务及生效配置、当前容器、端点、运行状态 |
 | GET | `/healthz` | 健康检查，返回版本 |
 
 ```bash
 curl -s -X POST http://127.0.0.1:9000/internal/deploy \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"api","image":"nginx:alpine"}'
+  -H 'Content-Type: application/json' -d '{
+    "name": "api",
+    "image": "ghcr.io/me/api:1.2.3",
+    "workdir": "/srv/api",
+    "compose": "services:\n  web:\n    image: ghcr.io/me/api:1.2.3\n    ports: [\"8080:80\"]\n"
+  }'
+
+# 后续部署只需给新镜像
+curl -s -X POST http://127.0.0.1:9000/internal/deploy \
+  -H 'Content-Type: application/json' -d '{"name":"api","image":"ghcr.io/me/api:1.2.4"}'
 
 curl -s http://127.0.0.1:9000/internal/jobs/<job_id>
 curl -s http://127.0.0.1:9000/internal/services
 ```
+
+### compose 约定
+
+- 单文件；所有 service 必须写 `image:`（拒绝 `build:`），不允许 `network_mode`，只有主服务可以写 `ports`
+- `container_name` 会被删掉；主服务原有宿主端口映射搬到 `expose`，只保留 `127.0.0.1:<slot>:<target>`
+- 主服务：只有一个 service 时自动推断；多 service 用 `x-dockroll.service` 指定。目标端口：`x-dockroll.port`，否则取 `ports`/`expose` 里唯一的容器端口；端口里含 `${VAR}` 会被拒绝
+- 这个顶层块设置每服务默认值（都可选，`config.yaml` 优先）：
+
+  ```yaml
+  x-dockroll:
+    service: web
+    port: 80
+    health_path: /healthz
+    canary_seconds: 120
+    weight_new: 9
+    weight_old: 1
+    stop_timeout: 15
+  ```
+
+- 每个 slot 是独立项目的 compose：`dockroll_<name>_<slot>`；相对路径按 `workdir`（或缺省时的落盘目录）解析。未显式 `name:` 的命名卷按 slot 各自独立——需要持久化的卷请写 `name:`/external，有状态服务不要放进被管理的 compose
+- 你自己的 compose 文件不会被修改，其他项目照旧可以自己跑 `docker compose`
+
+### slot 目录与日志
+
+每个 slot 渲染到 `<db 所在目录>/slots/<name>-<slot>/docker-compose.yml`（root 下也可通过 `~/dockroll/<name>-<slot>` 访问），顶层带 `name: dockroll_<name>_<slot>`，进入该目录即可直接 `docker compose ps | logs | down` 管理（手动 `up` 时加 `--project-directory <workdir>`，让相对路径按原目录解析）。
+
+该目录同时是这次部署的排查转储：
+
+| 文件 | 内容 |
+|---|---|
+| `docker-compose.yml` | 该 slot 渲染后的 compose（slot 回收时删除） |
+| `deploy.log` | 部署日志：步骤、耗时、路由/观察期决策、最终结果 |
+| `dockroll.log` | 程序完整操作日志：compose 命令及完整输出、每次健康探测、upstream 写入、nginx 校验/重载、错误 |
+
+旧 slot 回收后日志保留（之后若有部署复用同一 slot id，日志重新开始）。slot 产生之前就结束的部署（校验/拉取失败或「已是最新」）日志写到 `slots/<name>-job-<job_id>/`。
 
 ## 配置
 
@@ -129,32 +172,33 @@ curl -s http://127.0.0.1:9000/internal/services
 | 配置 | 默认 | 说明 |
 |---|---|---|
 | `listen` | `127.0.0.1:9000` | HTTP 监听地址 |
-| `db_path` | `/var/lib/dockroll/dockroll.db` | SQLite 文件 |
+| `db_path` | `/var/lib/dockroll/dockroll.db` | SQLite 文件；其所在目录同时存放 `compose/` 与 `slots/` |
 | `auth_token` | 空 | API 令牌，空则不校验 |
 | `docker_host` | `unix:///var/run/docker.sock` | 也可用 `DOCKER_HOST` 环境变量 |
-| `port_pool` | `30000-50000` | 宿主机端口池（仅 host 端口方案）；每次部署随机取空闲端口，支持区间与逗号列表 |
+| `port_pool` | `30000-50000` | 宿主机端口池（仅 host 端口方案）；每次部署随机取空闲端口 |
 | `nginx.mode` | `auto` | `auto` 自动探测；或强制 `host` / `docker` |
 | `nginx.container` | 空 | 多个 nginx 容器时指定名称 |
 | `nginx.network` | 空 | nginx 容器多个网络时指定 |
 | `nginx.upstream_dir` | `/etc/nginx/upstreams` | upstream 目录，需被 nginx include |
 | `defaults.health_path` | `/healthz` | 健康检查路径 |
+| `defaults.container_port` | `0` | compose 无法推断目标端口时的兜底 |
 | `defaults.canary_seconds` | `120` | 观察期（0 则直接切换） |
 | `defaults.weight_new` / `weight_old` | `9` / `1` | 观察期权重 |
-| `defaults.stop_timeout` | `15` | `docker stop` 优雅退出等待秒数 |
+| `defaults.stop_timeout` | `15` | `compose down` 的优雅停止等待秒数 |
 | `defaults.health_timeout` | `60` | 新容器健康检查超时 |
 | `defaults.max_fails` / `fail_timeout` / `keepalive` | `2` / `10` / `16` | 写入 upstream 的参数 |
-| `services.<name>` | | 按服务覆盖：`container_port`、`health_path`、`env`、`volumes`、`canary_seconds`、`weight_new`、`weight_old`、`stop_timeout` |
+| `services.<name>` | | 覆盖 `x-dockroll`：`container_port`、`health_path`、`canary_seconds`、`weight_new`、`weight_old`、`stop_timeout` |
 
-服务名规则 `^[a-z0-9][a-z0-9_-]{0,31}$`，首次部署时自动登记，`services` 段只用于覆盖默认值（环境变量、挂载卷等）。命令行参数：`--config`、`--listen`、`--db`、`--docker-host`、`--version`。
+服务名规则 `^[a-z0-9][a-z0-9_-]{0,31}$`。命令行参数：`--config`、`--listen`、`--db`、`--docker-host`、`--version`。
 
 ## 自动探测
 
 `nginx.mode: auto` 时，找运行中的 nginx 容器（镜像名含 `nginx`，或 `nginx.container` 指定），或宿主活的 nginx 进程 / systemd 单元；有歧义或都没有则启动失败。
 
-| nginx 形态 | upstream 地址 | 新容器 |
+| nginx 形态 | upstream 地址 | 新 slot |
 |---|---|---|
-| 宿主进程 / host 网络容器 | `127.0.0.1:<port_pool 中的端口>` | 发布 `-p 127.0.0.1:<port>:<容器端口>` |
-| bridge / 自定义网络容器 | `<容器IP>:<容器端口>` | 加入同一网络，不发布宿主端口 |
+| 宿主进程 / host 网络容器 | `127.0.0.1:<port_pool 中的端口>` | 主服务发布到 `127.0.0.1:<port>` |
+| bridge / 自定义网络容器 | `<容器IP>:<容器端口>` | 主服务加入同一网络，不发布宿主端口 |
 
 host 模式重载先试 `systemctl reload nginx`，退回 `nginx -s reload`；可用 `nginx.reload_command` / `nginx.validate_command` 覆盖。
 
@@ -174,7 +218,7 @@ make test
 
 - 仅支持 Linux（systemd 建议用于开机自启）
 - 一个 nginx 实例对应一个 dockroll；nginx 需能访问上述两种地址方案之一
-- 需要 root，或可访问 `docker.sock`、可执行 nginx 命令的权限
+- 需要 root（或可访问 `docker.sock`、可执行 nginx 命令的权限）以及 `docker compose` 插件
 - 单实例（SQLite 单写者）；不支持多节点
 
 ## 许可证

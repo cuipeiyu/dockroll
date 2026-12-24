@@ -63,15 +63,19 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 	raw, _ := io.ReadAll(r.Body)
 
 	var body struct {
-		Name  string `json:"name"`
-		Image string `json:"image"`
+		Name    string `json:"name"`
+		Image   string `json:"image"`
+		Compose string `json:"compose"`
+		Workdir string `json:"workdir"`
 	}
 	name := r.URL.Query().Get("name")
 	image := r.URL.Query().Get("image")
+	workdir := r.URL.Query().Get("workdir")
+	composeYAML := ""
 	trimmed := strings.TrimSpace(string(raw))
 	isJSON := strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "json") || strings.HasPrefix(trimmed, "{")
 	if len(trimmed) > 0 && isJSON {
@@ -85,25 +89,30 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		if body.Image != "" {
 			image = body.Image
 		}
+		if body.Workdir != "" {
+			workdir = body.Workdir
+		}
+		composeYAML = body.Compose
 	}
 	name = strings.TrimSpace(name)
 	image = strings.TrimSpace(image)
-	if name == "" || image == "" {
-		writeErr(w, http.StatusBadRequest, "name and image are required (JSON body or query string)")
+	workdir = strings.TrimSpace(workdir)
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "name is required (JSON body or query string)")
 		return
 	}
 	if !deployer.ValidServiceName(name) {
 		writeErr(w, http.StatusBadRequest, "invalid service name: must match ^[a-z0-9][a-z0-9_-]{0,31}$")
 		return
 	}
-	if !deployer.ValidImageRef(image) {
+	if image != "" && !deployer.ValidImageRef(image) {
 		writeErr(w, http.StatusBadRequest, "invalid image reference")
 		return
 	}
-	jobID, busy, err := s.dep.Deploy(name, image)
+	jobID, busy, err := s.dep.Deploy(name, image, composeYAML, workdir)
 	if err != nil {
-		s.log.Error("enqueue deploy", "service", name, "image", image, "err", err)
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		s.log.Warn("enqueue deploy rejected", "service", name, "err", err)
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if busy {

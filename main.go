@@ -103,6 +103,10 @@ func main() {
 			"expected", fmt.Sprintf("include %s/*.conf;", ng.UpstreamDir()))
 	}
 
+	if err := deployer.CheckCompose(ctx); err != nil {
+		fatalf("%v", err)
+	}
+
 	dep, err := deployer.New(cfg, st, dk, ng, logger)
 	if err != nil {
 		fatalf("init deployer: %v", err)
