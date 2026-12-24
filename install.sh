@@ -394,9 +394,11 @@ if [ "$OS" != "linux" ] || ! command -v systemctl >/dev/null 2>&1; then
 	exit 0
 fi
 
-# System user for SSH relay sessions (owns the control socket group).
+# System user for SSH relay sessions (owns the control socket group). The shell
+# is /bin/sh because sshd runs the authorized_keys forced command through it;
+# the account has no password and only the forced-command key can use it.
 if ! id -u dockroll >/dev/null 2>&1 && command -v useradd >/dev/null 2>&1; then
-	useradd --system --no-create-home --shell /usr/sbin/nologin dockroll 2>/dev/null || true
+	useradd --system --no-create-home --shell /bin/sh dockroll 2>/dev/null || true
 fi
 
 # --- nginx include (best effort, falls back to notes) -------------------------
@@ -449,7 +451,7 @@ ExecStart=/usr/local/bin/dockroll-agent serve --config /etc/dockroll/config.yaml
 Restart=always
 RestartSec=2
 RuntimeDirectory=dockroll
-RuntimeDirectoryMode=0750
+RuntimeDirectoryMode=0755
 
 [Install]
 WantedBy=multi-user.target
@@ -512,5 +514,5 @@ cat <<EOF
    add this line to the dockroll user's authorized_keys:
      command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@host
    then from CI:
-     dockroll deploy api --image ghcr.io/me/api:$SHA --host dockroll@this-host --wait
+     dockroll deploy api --image ghcr.io/me/api:\$SHA --host dockroll@this-host --wait
 EOF

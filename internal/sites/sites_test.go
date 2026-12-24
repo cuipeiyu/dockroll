@@ -79,6 +79,8 @@ func TestPushNoopAndStaticOnlyNoReload(t *testing.T) {
 	root := t.TempDir()
 	fake := &fakeNginx{}
 	m := New(root, filepath.Join(root, "secrets"), fake, nil)
+	m.settle = 0
+	m.checkRetry = 0
 	ctx := context.Background()
 
 	r1, err := m.Push(ctx, "api", tarOf(t, map[string]string{
@@ -90,6 +92,13 @@ func TestPushNoopAndStaticOnlyNoReload(t *testing.T) {
 	}
 	if !r1.Changed || !r1.Reloaded || r1.Release == "" || fake.validates != 1 || fake.reloads != 1 {
 		t.Fatalf("first push: res=%+v validates=%d reloads=%d", r1, fake.validates, fake.reloads)
+	}
+	fi, err := os.Stat(filepath.Join(root, "api", "releases", r1.Release))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o755 {
+		t.Fatalf("release dir mode = %v, want 0755 (nginx workers must traverse it)", fi.Mode().Perm())
 	}
 	cur, err := os.Readlink(filepath.Join(root, "api", "current"))
 	if err != nil || cur != filepath.Join("releases", r1.Release) {
@@ -132,6 +141,8 @@ func TestPushValidateFailureRollsBack(t *testing.T) {
 	root := t.TempDir()
 	fake := &fakeNginx{}
 	m := New(root, filepath.Join(root, "secrets"), fake, nil)
+	m.settle = 0
+	m.checkRetry = 0
 	ctx := context.Background()
 	r1, err := m.Push(ctx, "api", tarOf(t, map[string]string{"conf/a.conf": "ok"}, false), nil)
 	if err != nil {
@@ -160,6 +171,8 @@ func TestPushCheckFailureRollsBackAndReloadsOld(t *testing.T) {
 	root := t.TempDir()
 	fake := &fakeNginx{}
 	m := New(root, filepath.Join(root, "secrets"), fake, nil)
+	m.settle = 0
+	m.checkRetry = 0
 	ctx := context.Background()
 	r1, err := m.Push(ctx, "api", tarOf(t, map[string]string{"conf/a.conf": "v1"}, false), nil)
 	if err != nil {
@@ -183,6 +196,8 @@ func TestPushRejectsBadArchives(t *testing.T) {
 	root := t.TempDir()
 	fake := &fakeNginx{}
 	m := New(root, filepath.Join(root, "secrets"), fake, nil)
+	m.settle = 0
+	m.checkRetry = 0
 	ctx := context.Background()
 
 	// Path traversal.
@@ -223,6 +238,8 @@ func TestRollbackSwitchesBetweenReleases(t *testing.T) {
 	root := t.TempDir()
 	fake := &fakeNginx{}
 	m := New(root, filepath.Join(root, "secrets"), fake, nil)
+	m.settle = 0
+	m.checkRetry = 0
 	ctx := context.Background()
 	r1, err := m.Push(ctx, "api", tarOf(t, map[string]string{"conf/a.conf": "v1"}, false), nil)
 	if err != nil {
@@ -258,6 +275,8 @@ func TestListAndPutSecret(t *testing.T) {
 	secrets := filepath.Join(root, "secrets")
 	fake := &fakeNginx{}
 	m := New(root, secrets, fake, nil)
+	m.settle = 0
+	m.checkRetry = 0
 	if _, err := m.Push(context.Background(), "api", tarOf(t, map[string]string{"conf/a.conf": "v1"}, false), nil); err != nil {
 		t.Fatal(err)
 	}

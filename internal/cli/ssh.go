@@ -15,7 +15,8 @@ import (
 // command is the relay subcommand of dockroll-agent; with a forced command in
 // authorized_keys the remote side runs the same relay regardless.
 func sshArgs(host string) []string {
-	return []string{"-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, "dockroll-agent", "relay"}
+	return []string{"-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+		"-o", "StrictHostKeyChecking=accept-new", host, "dockroll-agent", "relay"}
 }
 
 // sshDial is a variable so tests can replace the ssh process with an in-process

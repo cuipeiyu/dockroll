@@ -52,6 +52,13 @@ type Manager struct {
 	log         *slog.Logger
 	checkClient *http.Client
 	now         func() time.Time
+
+	// settle is a short pause after reload: `nginx -s reload` returns before
+	// new workers finish binding, so the first request can hit the gap.
+	settle time.Duration
+	// checkRetry is how long a failing HTTP check is retried (covers worker
+	// startup and backends warming up). Zero means a single attempt.
+	checkRetry time.Duration
 }
 
 func New(root, secretsDir string, ng NginxController, log *slog.Logger) *Manager {
@@ -69,7 +76,9 @@ func New(root, secretsDir string, ng NginxController, log *slog.Logger) *Manager
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 			},
 		},
-		now: time.Now,
+		now:        time.Now,
+		settle:     150 * time.Millisecond,
+		checkRetry: 8 * time.Second,
 	}
 }
 
@@ -161,6 +170,11 @@ func (m *Manager) Push(ctx context.Context, site string, body io.Reader, checks 
 	} else if err := os.Rename(staging, target); err != nil {
 		return nil, fmt.Errorf("store release %s: %w", mf.ID, err)
 	}
+	// os.MkdirTemp creates the staging directory 0700; nginx workers run as an
+	// unprivileged user and must be able to traverse the release tree.
+	if err := os.Chmod(target, 0o755); err != nil {
+		return nil, err
+	}
 
 	var res *Result
 	aerr := m.ng.WithLock(func() error {
@@ -187,15 +201,13 @@ func (m *Manager) Push(ctx context.Context, site string, body io.Reader, checks 
 				_ = restoreCurrent(siteDir, old)
 				return fmt.Errorf("nginx reload failed for release %s: %w", mf.ID, err)
 			}
+			m.waitSettle(ctx)
 		}
 		for _, u := range checks {
-			if err := m.runCheck(ctx, u); err != nil {
+			if err := m.runCheckWithRetry(ctx, u); err != nil {
 				_ = restoreCurrent(siteDir, old)
-				if old != "" {
-					_ = m.ng.Reload(ctx)
-				} else {
-					_ = m.ng.Reload(ctx)
-				}
+				_ = m.ng.Reload(ctx)
+				m.waitSettle(ctx)
 				return fmt.Errorf("health check %s failed: %w; rolled back to %q", u, err, old)
 			}
 		}
@@ -242,6 +254,7 @@ func (m *Manager) Rollback(ctx context.Context, site string) (*Result, error) {
 			_ = restoreCurrent(siteDir, cur)
 			return fmt.Errorf("nginx reload failed: %w", err)
 		}
+		m.waitSettle(ctx)
 		_ = writePrevious(siteDir, cur)
 		res = &Result{Site: site, Release: prev, Previous: cur, Changed: true, Reloaded: true}
 		return nil
@@ -335,6 +348,37 @@ func (m *Manager) SecretsDir() string { return m.secretsDir }
 
 // Root returns the sites root directory.
 func (m *Manager) Root() string { return m.root }
+
+func (m *Manager) waitSettle(ctx context.Context) {
+	if m.settle <= 0 {
+		return
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(m.settle):
+	}
+}
+
+// runCheckWithRetry retries a failing probe until checkRetry elapses: reloads
+// are asynchronous and backends may need a moment to come up.
+func (m *Manager) runCheckWithRetry(ctx context.Context, url string) error {
+	deadline := time.Now().Add(m.checkRetry)
+	var last error
+	for {
+		last = m.runCheck(ctx, url)
+		if last == nil {
+			return nil
+		}
+		if !time.Now().Before(deadline) || ctx.Err() != nil {
+			return last
+		}
+		select {
+		case <-ctx.Done():
+			return last
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
 
 func (m *Manager) runCheck(ctx context.Context, url string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
