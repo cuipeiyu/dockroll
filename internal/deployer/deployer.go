@@ -956,7 +956,11 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 				}
 				ins, err := d.dk.ContainerInspect(ctx, newRef.id)
 				if err != nil || !ins.State.Running {
-					rollbackToOld("canary", fmt.Errorf("new container exited during canary: %v", err))
+					cause := errors.New("new container exited during canary")
+					if err != nil {
+						cause = fmt.Errorf("inspect new container during canary: %w", err)
+					}
+					rollbackToOld("canary", cause)
 					return
 				}
 				if err := d.healthOnce(ctx, newRef.endpoint, healthPath); err != nil {
@@ -1322,9 +1326,14 @@ func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog
 			}
 			if out, rerr := d.runCompose(ctx, "-p", project, "-f", slotPath, "--project-directory", projectDir, "up", "-d", "--remove-orphans"); rerr != nil {
 				jl.op("rollback up failed: %s", out)
-			} else if _, ferr := d.findPrimary(ctx, name, singletonSlot); ferr != nil {
+			} else if ref, ferr := d.findPrimary(ctx, name, singletonSlot); ferr != nil {
 				jl.op("rollback container not healthy: %v", ferr)
 			} else {
+				// compose recreated the container with a new id: keep the
+				// service record pointing at it so status/logs stay accurate.
+				if serr := d.st.SetServiceCurrent(name, ref.id, svc.CurrentImage, ref.hostPort); serr != nil {
+					jl.op("update service record after rollback failed: %v", serr)
+				}
 				jl.step("rollback finished with previous image %s", svc.CurrentImage)
 			}
 		} else {
