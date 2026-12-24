@@ -84,6 +84,39 @@ sudo ./install.sh --local ./dist/dockroll-linux-amd64
    }
    ```
 
+### Site config releases
+
+nginx business config (`server` / `location`) is versioned by dockroll as site releases instead of hand-edited files:
+
+```
+<nginx.sites_dir>/<site>/
+  releases/<id>/conf/*.conf      # http{} context config
+  releases/<id>/static/**        # optional static files
+  releases/<id>/manifest.json
+  current -> releases/<id>
+  .previous                      # id used by rollback
+```
+
+`dockroll nginx push <site> <dir>` packs `<dir>` (only `conf/` and `static/` are accepted serverside; symlinks and path escapes are rejected), posts it as a tar stream, and the daemon runs under the global nginx lock: materialize candidate release (content-addressed id, identical content is a no-op) -> point `current` at it -> `nginx -t` -> reload only when conf changed -> optional `--check <url>` probes (2xx expected) -> commit and keep the newest 3 releases. Any failure restores the previous symlink (and reloads the old config); `nginx rollback <site>` switches back and reloads. Static-only changes swap the symlink without a reload.
+
+Point nginx at the sites root (managed mode does this for you):
+
+```nginx
+include /etc/nginx/upstreams/*.conf;
+include /etc/nginx/dockroll/sites/*/current/conf/*.conf;
+```
+
+Secrets (TLS keys, htpasswd) go through `dockroll nginx secret put <name>` reading stdin; they are written 0600 under `nginx.secrets_dir` (mounted read-only in managed mode), never logged, and not rolled back with releases. Run `dockroll nginx reload` after rotating a secret.
+
+### Managed nginx
+
+`nginx.mode: managed` makes dockroll run the entry nginx itself as a compose-managed singleton container (`dockroll-nginx`, project `dockroll-nginx`, network `dockroll`, ports 80/443):
+
+- startup creates the host directories, writes the stable `00-dockroll.conf` include (`upstreams/*.conf` + `sites/*/current/conf/*.conf`) and brings the container up;
+- app slots join the `dockroll` network and are addressed by container IP, no host port pool needed;
+- `static/` and `secrets/` and the sites root are bind-mounted, so releasing a site only moves a symlink and reloads;
+- updating nginx's own image is a `singleton` deploy (`x-dockroll.strategy: singleton`); expect a short port gap while the container is replaced.
+
 ### Upstream file ownership
 
 Each service has its own file `<upstream_dir>/<service>.conf`. dockroll only owns the `server` lines between the markers; everything else is yours and preserved byte for byte:
@@ -125,7 +158,11 @@ dockroll job <job_id>             # progress of a deployment
 dockroll logs api                 # last 50 lines of the current slot's deploy.log
 dockroll logs api --full -n 200   # full operation log (dockroll.log)
 dockroll logs api -f              # follow
+dockroll nginx push api ./nginx/api --check https://api.example.com/   # versioned site config release
+dockroll nginx status             # current/previous releases per site
+dockroll nginx rollback api       # switch back to the previous release
 dockroll nginx reload             # validate (nginx -t) and reload nginx under the global lock
+ssh deploy@prod 'dockroll nginx secret put tls/api.key' < api.key   # stdin only, 0600, never logged
 dockroll upgrade                  # replace both binaries with the latest release
 dockroll version
 ```
@@ -145,6 +182,10 @@ Listens on `127.0.0.1:9000` by default. With `auth_token` set, requests need `Au
 | Method | Path | Description |
 |---|---|---|
 | POST | `/internal/nginx/reload` | Run `nginx -t` and reload under the global nginx lock (used after out-of-band config changes; shared with upstream writes and image swaps) |
+| POST | `/internal/sites/{site}/push` | Body: tar(.gz) of `conf/` and/or `static/`; versioned release, validate, reload if conf changed, optional `?check=<url>` probes. Returns release ids |
+| POST | `/internal/sites/{site}/rollback` | Switch the site to its previous release, validate and reload |
+| GET | `/internal/sites` | Sites with current/previous release ids and stored releases |
+| PUT | `/internal/secrets/{name}` | Body: secret bytes, stored 0600 under `nginx.secrets_dir`; content never logged |
 | POST | `/internal/deploy` | Body: `name` (required), `image` (overrides the primary service image; required unless `compose` in the same request provides one), `compose` (standard compose YAML; stored per service and optional on later deploys), `workdir` (optional absolute dir for relative paths / `.env`, defaults to the stored compose dir). Returns `202` with a `job_id`; a concurrent deploy of the same service returns `409` |
 | GET | `/internal/jobs/{id}` | Deployment progress: `status`, `step`, `error`, timestamps |
 | GET | `/internal/services` | Services with effective settings, current container, endpoint and running state |
@@ -222,7 +263,12 @@ The config file is optional (`/etc/dockroll/config.yaml`); built-in defaults app
 | `auth_token` | empty | API token (empty only allowed on loopback); `DOCKROLL_TOKEN` env var works too |
 | `docker_host` | `unix:///var/run/docker.sock` | `DOCKER_HOST` env var works too |
 | `port_pool` | `30000-50000` | Host port pool (host-port scheme); a random free port is picked per deploy |
-| `nginx.mode` | `auto` | `auto` detect; or force `host` / `docker` |
+| `nginx.mode` | `auto` | `auto` detect; or force `host` / `docker` / `managed` |
+| `nginx.image` | `nginx:stable-alpine` | Image for `mode: managed` (also the target of singleton image upgrades) |
+| `nginx.sites_dir` | `/var/lib/dockroll/sites` | Host directory of site releases (`<site>/releases/<id>/` + `current` symlink); mounted at `/etc/nginx/dockroll/sites` in managed mode |
+| `nginx.secrets_dir` | `/var/lib/dockroll/secrets` | Host directory for secrets written via the API (0600); mounted read-only at `/etc/nginx/dockroll/secrets` in managed mode |
+| `nginx.bootstrap_dir` | `/var/lib/dockroll/nginx/bootstrap` | Host directory holding the managed container's stable `00-dockroll.conf` (mounted at `/etc/nginx/conf.d`) |
+| `nginx.http_port` / `https_port` | `80` / `443` | Published ports of the managed nginx container |
 | `nginx.container` | empty | nginx container name when several exist |
 | `nginx.network` | empty | Network name when the nginx container has several |
 | `nginx.upstream_dir` | `/etc/nginx/upstreams` | Upstream conf dir, must be included by nginx |

@@ -27,8 +27,20 @@ docker_host: unix:///var/run/docker.sock
 port_pool: "30000-50000"
 
 nginx:
-  # auto: auto-detect; or set explicitly to host or docker
+  # auto: auto-detect; host / docker: external nginx; managed: dockroll runs the
+  # entry nginx as a compose-managed singleton container (dockroll-nginx on the
+  # dockroll network, ports 80/443, stable includes + mounted sites/secrets)
   mode: auto
+  # Managed mode image (also the target for singleton nginx image upgrades)
+  image: nginx:stable-alpine
+  # Site releases (conf/ + static/) live here; mounted at /etc/nginx/dockroll/sites
+  sites_dir: /var/lib/dockroll/sites
+  # Secrets written by `dockroll nginx secret put` (0600); mounted read-only
+  secrets_dir: /var/lib/dockroll/secrets
+  # Stable include file for the managed container (mounted at /etc/nginx/conf.d)
+  bootstrap_dir: /var/lib/dockroll/nginx/bootstrap
+  http_port: 80
+  https_port: 443
   # nginx container name when mode is docker (required if several nginx containers exist)
   # container: nginx
   # Pick one when the nginx container is attached to several networks

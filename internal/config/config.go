@@ -41,12 +41,20 @@ type Defaults struct {
 }
 
 type Nginx struct {
-	Mode            string `yaml:"mode"` // auto | host | docker
+	Mode            string `yaml:"mode"` // auto | host | docker | managed
 	Container       string `yaml:"container"`
 	Network         string `yaml:"network"`
 	UpstreamDir     string `yaml:"upstream_dir"`
 	ReloadCommand   string `yaml:"reload_command"`
 	ValidateCommand string `yaml:"validate_command"`
+	// Managed mode: container image, host directories mounted into the managed
+	// nginx container, and published ports.
+	Image        string `yaml:"image"`
+	SitesDir     string `yaml:"sites_dir"`
+	SecretsDir   string `yaml:"secrets_dir"`
+	BootstrapDir string `yaml:"bootstrap_dir"`
+	HTTPPort     int    `yaml:"http_port"`
+	HTTPSPort    int    `yaml:"https_port"`
 }
 
 type Service struct {
@@ -89,8 +97,14 @@ func defaults() *Config {
 			Keepalive:     16,
 		},
 		Nginx: Nginx{
-			Mode:        "auto",
-			UpstreamDir: "/etc/nginx/upstreams",
+			Mode:         "auto",
+			UpstreamDir:  "/etc/nginx/upstreams",
+			Image:        "nginx:stable-alpine",
+			SitesDir:     "/var/lib/dockroll/sites",
+			SecretsDir:   "/var/lib/dockroll/secrets",
+			BootstrapDir: "/var/lib/dockroll/nginx/bootstrap",
+			HTTPPort:     80,
+			HTTPSPort:    443,
 		},
 	}
 }
@@ -194,6 +208,24 @@ func (c *Config) normalize() {
 	}
 	if strings.TrimSpace(c.Nginx.UpstreamDir) == "" {
 		c.Nginx.UpstreamDir = "/etc/nginx/upstreams"
+	}
+	if strings.TrimSpace(c.Nginx.Image) == "" {
+		c.Nginx.Image = "nginx:stable-alpine"
+	}
+	if strings.TrimSpace(c.Nginx.SitesDir) == "" {
+		c.Nginx.SitesDir = "/var/lib/dockroll/sites"
+	}
+	if strings.TrimSpace(c.Nginx.SecretsDir) == "" {
+		c.Nginx.SecretsDir = "/var/lib/dockroll/secrets"
+	}
+	if strings.TrimSpace(c.Nginx.BootstrapDir) == "" {
+		c.Nginx.BootstrapDir = "/var/lib/dockroll/nginx/bootstrap"
+	}
+	if c.Nginx.HTTPPort <= 0 {
+		c.Nginx.HTTPPort = 80
+	}
+	if c.Nginx.HTTPSPort <= 0 {
+		c.Nginx.HTTPSPort = 443
 	}
 }
 

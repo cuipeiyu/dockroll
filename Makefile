@@ -23,7 +23,7 @@ release: dist
 				-ldflags "$(LDFLAGS)" -o dist/$$b-$$os-$$arch ./cmd/$$b || exit 1; \
 		done; \
 	done
-	@cd dist && rm -f SHA256SUMS && (command -v sha256sum >/dev/null 2>&1 && sha256sum dockroll-* dockroll-agent-* > SHA256SUMS || shasum -a 256 dockroll-* dockroll-agent-* > SHA256SUMS)
+	@cd dist && rm -f SHA256SUMS && files=""; for t in $(TARGETS); do os=$${t%/*}; arch=$${t#*/}; for b in $(BINARIES); do files="$$files $$b-$$os-$$arch"; done; done; (command -v sha256sum >/dev/null 2>&1 && sha256sum $$files > SHA256SUMS || shasum -a 256 $$files > SHA256SUMS)
 
 test:
 	go test ./...

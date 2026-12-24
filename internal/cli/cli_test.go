@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -758,5 +761,110 @@ func TestNginxReload(t *testing.T) {
 	code, _, errb = runCLI(t, "", "nginx", "bogus")
 	if code != 1 || !strings.Contains(errb, "unknown nginx subcommand") {
 		t.Fatalf("code=%d err=%q", code, errb)
+	}
+}
+
+func TestNginxPushRollbackStatusSecret(t *testing.T) {
+	var lastBody []byte
+	var lastQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/internal/sites/api/push":
+			lastBody, _ = io.ReadAll(r.Body)
+			lastQuery = r.URL.RawQuery
+			_, _ = w.Write([]byte(`{"site":"api","release":"abc123def456","previous":"old1","changed":true,"reloaded":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/internal/sites/api/rollback":
+			_, _ = w.Write([]byte(`{"site":"api","release":"old1","previous":"abc123def456","changed":true,"reloaded":true}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/internal/sites":
+			_, _ = w.Write([]byte(`{"sites":[{"site":"api","current":"abc123def456","previous":"old1","releases":[{"id":"abc123def456","created_at":"2026-12-24T00:00:00Z","current":true}]}]}`))
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/internal/secrets/"):
+			b, _ := io.ReadAll(r.Body)
+			_, _ = w.Write([]byte(`{"name":"tls/api.key","bytes":` + fmt.Sprintf("%d", len(b)) + `}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	siteDir := filepath.Join(t.TempDir(), "api")
+	if err := os.MkdirAll(filepath.Join(siteDir, "conf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(siteDir, "static"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(siteDir, "conf", "api.conf"), []byte("server { listen 80; }"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(siteDir, "static", "index.html"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, errb := runCLI(t, "", "nginx", "push", "api", siteDir,
+		"--check", "http://127.0.0.1:9000/healthz",
+		"--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" {
+		t.Fatalf("push: code=%d out=%q err=%q", code, out, errb)
+	}
+	if !strings.Contains(out, "release abc123def456") || !strings.Contains(out, "reloaded=yes") {
+		t.Fatalf("push out=%q", out)
+	}
+	if !strings.Contains(lastQuery, "check=http%3A%2F%2F127.0.0.1%3A9000%2Fhealthz") {
+		t.Fatalf("check query = %q", lastQuery)
+	}
+	// The archive is gzip'ed tar containing conf/api.conf and static/index.html.
+	gz, err := gzip.NewReader(bytes.NewReader(lastBody))
+	if err != nil {
+		t.Fatalf("archive not gzip: %v", err)
+	}
+	tr := tar.NewReader(gz)
+	names := map[string]bool{}
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		names[hdr.Name] = true
+	}
+	if !names["conf/api.conf"] || !names["static/index.html"] {
+		t.Fatalf("archive entries = %v", names)
+	}
+
+	code, out, errb = runCLI(t, "", "nginx", "rollback", "api", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" || !strings.Contains(out, "release old1") {
+		t.Fatalf("rollback: code=%d out=%q err=%q", code, out, errb)
+	}
+
+	code, out, errb = runCLI(t, "", "nginx", "status", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" || !strings.Contains(out, "abc123def456") || !strings.Contains(out, "old1") {
+		t.Fatalf("status: code=%d out=%q err=%q", code, out, errb)
+	}
+
+	code, out, errb = runCLI(t, "PRIVATE KEY", "nginx", "secret", "put", "tls/api.key",
+		"--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" || !strings.Contains(out, "secret tls/api.key stored (11 bytes)") {
+		t.Fatalf("secret: code=%d out=%q err=%q", code, out, errb)
+	}
+}
+
+func TestBuildSiteArchiveRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "conf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "conf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "conf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", filepath.Join(dir, "conf", "leak.conf")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildSiteArchive(dir); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected symlink rejection, got %v", err)
 	}
 }

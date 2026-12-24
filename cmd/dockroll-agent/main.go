@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"github.com/cuipeiyu/dockroll/internal/docker"
 	"github.com/cuipeiyu/dockroll/internal/nginx"
 	"github.com/cuipeiyu/dockroll/internal/server"
+	"github.com/cuipeiyu/dockroll/internal/sites"
 	"github.com/cuipeiyu/dockroll/internal/store"
 	"github.com/cuipeiyu/dockroll/internal/upgrader"
 )
@@ -169,6 +171,23 @@ func runServe(args []string) {
 		}
 	}
 
+	if err := deployer.CheckCompose(ctx); err != nil {
+		fatalf("%v", err)
+	}
+
+	if strings.EqualFold(strings.TrimSpace(cfg.Nginx.Mode), "managed") {
+		mnc, merr := nginx.EnsureManaged(ctx, cfg.Nginx, filepath.Dir(cfg.DBPath), logger)
+		if merr != nil {
+			fatalf("managed nginx: %v", merr)
+		}
+		cfg.Nginx = mnc
+		logger.Info("managed nginx ready",
+			"container", cfg.Nginx.Container,
+			"network", cfg.Nginx.Network,
+			"image", cfg.Nginx.Image,
+			"sites_dir", cfg.Nginx.SitesDir)
+	}
+
 	ng, err := nginx.New(ctx, cfg.Nginx, dk)
 	if err != nil {
 		fatalf("detect nginx: %v", err)
@@ -184,17 +203,14 @@ func runServe(args []string) {
 			"expected", fmt.Sprintf("include %s/*.conf;", ng.UpstreamDir()))
 	}
 
-	if err := deployer.CheckCompose(ctx); err != nil {
-		fatalf("%v", err)
-	}
-
 	dep, err := deployer.New(cfg, st, dk, ng, logger, version)
 	if err != nil {
 		fatalf("init deployer: %v", err)
 	}
 	dep.Reconcile(ctx)
 
-	handler := server.New(cfg, st, dep, logger, version)
+	siteMgr := sites.New(cfg.Nginx.SitesDir, cfg.Nginx.SecretsDir, ng, logger)
+	handler := server.New(cfg, st, dep, siteMgr, logger, version)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,

@@ -362,9 +362,15 @@ if [ ! -f "$CONFIG_FILE" ]; then
 # docker_host: unix:///var/run/docker.sock
 # port_pool: "30000-50000"  # host-port scheme; random free port picked per deploy
 # nginx:
-#   mode: auto              # auto | host | docker
+#   mode: auto              # auto | host | docker | managed
+#   # image: nginx:stable-alpine
 #   # container: nginx
 #   # network: mynet
+#   # sites_dir: /var/lib/dockroll/sites
+#   # secrets_dir: /var/lib/dockroll/secrets
+#   # bootstrap_dir: /var/lib/dockroll/nginx/bootstrap
+#   # http_port: 80
+#   # https_port: 443
 #   upstream_dir: /etc/nginx/upstreams
 # defaults:
 #   health_path: /healthz

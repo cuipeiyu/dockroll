@@ -3,15 +3,19 @@
 package cli
 
 import (
+	"archive/tar"
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,6 +39,10 @@ Usage:
   dockroll job <job-id> [flags]       show deployment progress
   dockroll logs <name> [flags]        show logs of the current slot
   dockroll nginx reload [flags]       validate and reload nginx (shared lock with deploys)
+  dockroll nginx push <site> <dir>    upload conf/ + static/ as a new release, validate, reload, check
+  dockroll nginx rollback <site>      switch the site back to the previous release
+  dockroll nginx status               list sites with current/previous releases
+  dockroll nginx secret put <name>    store a secret read from stdin (0600, never logged)
   dockroll upgrade [flags]            replace the binaries with the latest release, then offer to restart
   dockroll serve [flags]              start the daemon (dispatches to dockroll-agent serve)
   dockroll agent [args]               run dockroll-agent directly (plugin dispatch)
@@ -48,7 +56,7 @@ Common flags (deploy/services/status/job/logs):
                     dockroll-agent relay pipes HTTP to the control socket
   --token <token>   API token (default: auth_token from config or DOCKROLL_TOKEN);
                     required when the URL points at a non-loopback host
-  --json            print raw JSON instead of a table (deploy/services/status/job)
+  --json            print raw JSON instead of a table (deploy/services/status/job/nginx push|rollback|status)
 
 Deploy flags:
   --image <ref>      image for the primary service (required unless --compose supplies one)
@@ -91,7 +99,7 @@ func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Write
 	case "logs":
 		return cmdLogs(args[1:], stdout, stderr)
 	case "nginx":
-		return cmdNginx(args[1:], stdout, stderr)
+		return cmdNginx(args[1:], stdin, stdout, stderr)
 	case "upgrade":
 		return cmdUpgrade(args[1:], version, stdout, stderr)
 	case "serve":
@@ -167,6 +175,33 @@ func (c *apiClient) do(method, path string, body []byte, contentType string) (in
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	resp, err := c.hc.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, data, nil
+}
+
+// doStream sends a streaming request body (uploads) without the default 30s
+// client timeout, so large pushes are not cut off mid-transfer.
+func (c *apiClient) doStream(method, path, contentType string, body io.Reader) (int, []byte, error) {
+	req, err := http.NewRequest(method, c.base+path, body)
+	if err != nil {
+		return 0, nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	hc := *c.hc
+	hc.Timeout = 0
+	resp, err := hc.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -997,18 +1032,26 @@ func waitServiceVersion(ctx context.Context, base, want string, timeout time.Dur
 
 // --- nginx -------------------------------------------------------------------
 
-func cmdNginx(args []string, stdout, stderr io.Writer) int {
+func cmdNginx(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return fail(stderr, "usage: dockroll nginx <reload|...> [flags]")
+		return fail(stderr, "usage: dockroll nginx <reload|push|rollback|status|secret> [flags]")
 	}
 	switch args[0] {
 	case "reload":
 		return cmdNginxReload(args[1:], stdout, stderr)
+	case "push":
+		return cmdNginxPush(args[1:], stdout, stderr)
+	case "rollback":
+		return cmdNginxRollback(args[1:], stdout, stderr)
+	case "status":
+		return cmdNginxStatus(args[1:], stdout, stderr)
+	case "secret":
+		return cmdNginxSecret(args[1:], stdin, stdout, stderr)
 	case "help", "-h", "--help":
-		fmt.Fprintln(stdout, "usage: dockroll nginx reload [--host user@host]")
+		fmt.Fprintln(stdout, "usage: dockroll nginx <reload|push <site> <dir>|rollback <site>|status|secret put <name>> [flags]")
 		return 0
 	default:
-		return fail(stderr, "unknown nginx subcommand %q (usage: dockroll nginx reload)", args[0])
+		return fail(stderr, "unknown nginx subcommand %q", args[0])
 	}
 }
 
@@ -1038,5 +1081,334 @@ func cmdNginxReload(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, "%v", apiError(status, body))
 	}
 	fmt.Fprintln(stdout, "nginx validated and reloaded")
+	return 0
+}
+
+// stringList collects repeatable string flags (e.g. --check).
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+type siteResult struct {
+	Site     string   `json:"site"`
+	Release  string   `json:"release"`
+	Previous string   `json:"previous"`
+	Changed  bool     `json:"changed"`
+	Reloaded bool     `json:"reloaded"`
+	Checks   []string `json:"checks"`
+}
+
+func printSiteResult(w io.Writer, r *siteResult, asJSON bool, raw []byte) error {
+	if asJSON {
+		return printJSON(w, raw)
+	}
+	fmt.Fprintf(w, "site %s: release %s", r.Site, r.Release)
+	if !r.Changed {
+		fmt.Fprint(w, " (unchanged)")
+	}
+	if r.Previous != "" {
+		fmt.Fprintf(w, " previous=%s", r.Previous)
+	}
+	fmt.Fprintf(w, " reloaded=%s\n", yesNo(r.Reloaded))
+	return nil
+}
+
+// buildSiteArchive packs dir into a temporary .tar.gz containing paths
+// relative to dir. Only regular files are accepted.
+func buildSiteArchive(dir string) (*os.File, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", dir)
+	}
+	root := filepath.Clean(dir)
+	f, err := os.CreateTemp("", "dockroll-site-*.tar.gz")
+	if err != nil {
+		return nil, err
+	}
+	cleanup := func() {
+		name := f.Name()
+		_ = f.Close()
+		_ = os.Remove(name)
+	}
+	gw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gw)
+	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		rel, rerr := filepath.Rel(root, p)
+		if rerr != nil {
+			return rerr
+		}
+		if rel == "." {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("%q is not a regular file (symlinks and specials are not supported)", relSlash)
+		}
+		fi, ierr := d.Info()
+		if ierr != nil {
+			return ierr
+		}
+		hdr := &tar.Header{
+			Name:     relSlash,
+			Mode:     0o644,
+			Size:     fi.Size(),
+			ModTime:  fi.ModTime(),
+			Typeflag: tar.TypeReg,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		src, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(tw, src)
+		closeErr := src.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	})
+	closeErr := tw.Close()
+	gwErr := gw.Close()
+	if walkErr != nil {
+		cleanup()
+		return nil, walkErr
+	}
+	if closeErr != nil || gwErr != nil {
+		cleanup()
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		return nil, gwErr
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, err
+	}
+	return f, nil
+}
+
+func cmdNginxPush(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("dockroll nginx push", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath, rawURL, rawToken, host := addCommonFlags(fs)
+	asJSON := fs.Bool("json", false, "print raw JSON")
+	var checks stringList
+	fs.Var(&checks, "check", "URL to GET after reload; expect 2xx (repeatable)")
+
+	pos, help, err := parseFlags(fs, args)
+	if help {
+		return 0
+	}
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	if len(pos) != 2 {
+		return fail(stderr, "usage: dockroll nginx push <site> <dir> [--check <url>]...")
+	}
+	site, dir := pos[0], pos[1]
+	archive, err := buildSiteArchive(dir)
+	if err != nil {
+		return fail(stderr, "pack %s: %v", dir, err)
+	}
+	defer func() {
+		name := archive.Name()
+		_ = archive.Close()
+		_ = os.Remove(name)
+	}()
+
+	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken, *host)
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	path := "/internal/sites/" + url.PathEscape(site) + "/push"
+	if len(checks) > 0 {
+		q := url.Values{}
+		for _, c := range checks {
+			q.Add("check", c)
+		}
+		path += "?" + q.Encode()
+	}
+	status, raw, err := client.doStream(http.MethodPost, path, "application/gzip", archive)
+	if err != nil {
+		return fail(stderr, "request failed: %v", err)
+	}
+	if status != http.StatusOK {
+		return fail(stderr, "%v", apiError(status, raw))
+	}
+	var res siteResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return fail(stderr, "unexpected response: %s", strings.TrimSpace(string(raw)))
+	}
+	if err := printSiteResult(stdout, &res, *asJSON, raw); err != nil {
+		return fail(stderr, "write output: %v", err)
+	}
+	return 0
+}
+
+func cmdNginxRollback(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("dockroll nginx rollback", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath, rawURL, rawToken, host := addCommonFlags(fs)
+	asJSON := fs.Bool("json", false, "print raw JSON")
+
+	pos, help, err := parseFlags(fs, args)
+	if help {
+		return 0
+	}
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	if len(pos) != 1 {
+		return fail(stderr, "usage: dockroll nginx rollback <site>")
+	}
+	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken, *host)
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	status, raw, err := client.do(http.MethodPost, "/internal/sites/"+url.PathEscape(pos[0])+"/rollback", nil, "")
+	if err != nil {
+		return fail(stderr, "request failed: %v", err)
+	}
+	if status != http.StatusOK {
+		return fail(stderr, "%v", apiError(status, raw))
+	}
+	var res siteResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return fail(stderr, "unexpected response: %s", strings.TrimSpace(string(raw)))
+	}
+	if err := printSiteResult(stdout, &res, *asJSON, raw); err != nil {
+		return fail(stderr, "write output: %v", err)
+	}
+	return 0
+}
+
+type siteStatus struct {
+	Site     string `json:"site"`
+	Current  string `json:"current"`
+	Previous string `json:"previous"`
+	Releases []struct {
+		ID         string `json:"id"`
+		CreatedAt  string `json:"created_at"`
+		ConfHash   string `json:"conf_hash"`
+		StaticHash string `json:"static_hash"`
+		Current    bool   `json:"current"`
+	} `json:"releases"`
+}
+
+func cmdNginxStatus(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("dockroll nginx status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath, rawURL, rawToken, host := addCommonFlags(fs)
+	asJSON := fs.Bool("json", false, "print raw JSON")
+
+	pos, help, err := parseFlags(fs, args)
+	if help {
+		return 0
+	}
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	if len(pos) != 0 {
+		return fail(stderr, "usage: dockroll nginx status [--json]")
+	}
+	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken, *host)
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	status, raw, err := client.do(http.MethodGet, "/internal/sites", nil, "")
+	if err != nil {
+		return fail(stderr, "request failed: %v", err)
+	}
+	if status != http.StatusOK {
+		return fail(stderr, "%v", apiError(status, raw))
+	}
+	if *asJSON {
+		if err := printJSON(stdout, raw); err != nil {
+			return fail(stderr, "write output: %v", err)
+		}
+		return 0
+	}
+	var body struct {
+		Sites []siteStatus `json:"sites"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return fail(stderr, "unexpected response: %s", strings.TrimSpace(string(raw)))
+	}
+	if len(body.Sites) == 0 {
+		fmt.Fprintln(stdout, "no sites")
+		return 0
+	}
+	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "SITE\tCURRENT\tPREVIOUS\tRELEASES\tUPDATED")
+	for _, st := range body.Sites {
+		updated := ""
+		if len(st.Releases) > 0 {
+			updated = st.Releases[0].CreatedAt
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\n", st.Site, dash(st.Current), dash(st.Previous), len(st.Releases), dash(updated))
+	}
+	if err := tw.Flush(); err != nil {
+		return fail(stderr, "write output: %v", err)
+	}
+	return 0
+}
+
+func cmdNginxSecret(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] != "put" {
+		return fail(stderr, "usage: dockroll nginx secret put <name>   (content is read from stdin)")
+	}
+	fs := flag.NewFlagSet("dockroll nginx secret put", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath, rawURL, rawToken, host := addCommonFlags(fs)
+	pos, help, err := parseFlags(fs, args[1:])
+	if help {
+		return 0
+	}
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	if len(pos) != 1 {
+		return fail(stderr, "usage: dockroll nginx secret put <name>   (content is read from stdin)")
+	}
+	name := pos[0]
+	segs := strings.Split(name, "/")
+	escaped := make([]string, len(segs))
+	for i, seg := range segs {
+		escaped[i] = url.PathEscape(seg)
+	}
+	client, err := newAPIClient(*cfgPath, *rawURL, *rawToken, *host)
+	if err != nil {
+		return fail(stderr, "%v", err)
+	}
+	status, raw, err := client.doStream(http.MethodPut, "/internal/secrets/"+strings.Join(escaped, "/"), "application/octet-stream", stdin)
+	if err != nil {
+		return fail(stderr, "request failed: %v", err)
+	}
+	if status != http.StatusOK {
+		return fail(stderr, "%v", apiError(status, raw))
+	}
+	var res struct {
+		Name  string `json:"name"`
+		Bytes int64  `json:"bytes"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return fail(stderr, "unexpected response: %s", strings.TrimSpace(string(raw)))
+	}
+	fmt.Fprintf(stdout, "secret %s stored (%d bytes); run `dockroll nginx reload` to apply\n", res.Name, res.Bytes)
 	return 0
 }

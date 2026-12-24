@@ -14,6 +14,7 @@ import (
 
 	"github.com/cuipeiyu/dockroll/internal/config"
 	"github.com/cuipeiyu/dockroll/internal/deployer"
+	"github.com/cuipeiyu/dockroll/internal/sites"
 	"github.com/cuipeiyu/dockroll/internal/store"
 )
 
@@ -21,18 +22,23 @@ type Server struct {
 	cfg     *config.Config
 	st      *store.Store
 	dep     *deployer.Deployer
+	sites   *sites.Manager
 	log     *slog.Logger
 	version string
 }
 
-func New(cfg *config.Config, st *store.Store, dep *deployer.Deployer, log *slog.Logger, version string) http.Handler {
-	s := &Server{cfg: cfg, st: st, dep: dep, log: log, version: version}
+func New(cfg *config.Config, st *store.Store, dep *deployer.Deployer, siteMgr *sites.Manager, log *slog.Logger, version string) http.Handler {
+	s := &Server{cfg: cfg, st: st, dep: dep, sites: siteMgr, log: log, version: version}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /internal/deploy", s.handleDeploy)
 	mux.HandleFunc("GET /internal/jobs/{id}", s.handleJob)
 	mux.HandleFunc("GET /internal/services", s.handleServices)
 	mux.HandleFunc("GET /internal/active", s.handleActive)
 	mux.HandleFunc("POST /internal/nginx/reload", s.handleNginxReload)
+	mux.HandleFunc("POST /internal/sites/{site}/push", s.handleSitePush)
+	mux.HandleFunc("POST /internal/sites/{site}/rollback", s.handleSiteRollback)
+	mux.HandleFunc("GET /internal/sites", s.handleSites)
+	mux.HandleFunc("PUT /internal/secrets/{name...}", s.handleSecretPut)
 	mux.HandleFunc("GET /internal/healthz", s.handleHealth)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	return mux
@@ -191,6 +197,84 @@ func (s *Server) handleNginxReload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "reloaded"})
+}
+
+func (s *Server) handleSitePush(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if s.sites == nil {
+		writeErr(w, http.StatusServiceUnavailable, "site manager is not configured")
+		return
+	}
+	site := r.PathValue("site")
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<30)
+	res, err := s.sites.Push(r.Context(), site, r.Body, r.URL.Query()["check"])
+	if err != nil {
+		s.log.Warn("site push rejected", "site", site, "err", err)
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSiteRollback(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if s.sites == nil {
+		writeErr(w, http.StatusServiceUnavailable, "site manager is not configured")
+		return
+	}
+	site := r.PathValue("site")
+	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	defer cancel()
+	res, err := s.sites.Rollback(ctx, site)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSites(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if s.sites == nil {
+		writeErr(w, http.StatusServiceUnavailable, "site manager is not configured")
+		return
+	}
+	list, err := s.sites.List()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sites": list})
+}
+
+func (s *Server) handleSecretPut(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if s.sites == nil {
+		writeErr(w, http.StatusServiceUnavailable, "site manager is not configured")
+		return
+	}
+	name := r.PathValue("name")
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
+	n, err := s.sites.PutSecret(name, r.Body)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Only the name and size are logged, never the content.
+	s.log.Info("secret stored", "name", name, "bytes", n)
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "bytes": n})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

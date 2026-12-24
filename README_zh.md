@@ -84,6 +84,39 @@ sudo ./install.sh --local ./dist/dockroll-linux-amd64
    }
    ```
 
+### 站点配置发布
+
+nginx 业务配置（`server` / `location`）由 dockroll 按站点 release 版本化，不再手改文件：
+
+```
+<nginx.sites_dir>/<site>/
+  releases/<id>/conf/*.conf      # http{} 上下文配置
+  releases/<id>/static/**        # 可选静态文件
+  releases/<id>/manifest.json
+  current -> releases/<id>
+  .previous                      # 回滚用的上一版 id
+```
+
+`dockroll nginx push <site> <dir>` 把 `<dir>` 打包（服务端只接受 `conf/` 与 `static/`，拒绝符号链接与路径逃逸）以 tar 流上传；守护进程在全局 nginx 锁下执行：物化候选 release（内容寻址 id，内容相同直接 no-op）→ `current` 指向候选 → `nginx -t` → 仅当 conf 有变化才 reload → 可选 `--check <url>` 探测（期望 2xx）→ 提交并保留最近 3 版。任一步失败都会还原软链（并重载旧配置）；`nginx rollback <site>` 切回上一版并重载。纯静态文件变化只切软链、不 reload。
+
+让 nginx 引入站点根目录（managed 模式已自动写好）：
+
+```nginx
+include /etc/nginx/upstreams/*.conf;
+include /etc/nginx/dockroll/sites/*/current/conf/*.conf;
+```
+
+secret（TLS 私钥、htpasswd 等）走 `dockroll nginx secret put <name>` 从 stdin 读取，以 0600 写入 `nginx.secrets_dir`（managed 模式只读挂载），不进日志，也不随 release 回滚。轮换后执行 `dockroll nginx reload`。
+
+### 托管 nginx
+
+`nginx.mode: managed` 时 dockroll 用 compose 自建并管理入口 nginx（singleton 容器 `dockroll-nginx`，项目 `dockroll-nginx`，网络 `dockroll`，端口 80/443）：
+
+- 启动时创建宿主目录、写入稳定的 `00-dockroll.conf` include（`upstreams/*.conf` + `sites/*/current/conf/*.conf`）并拉起容器
+- 应用 slot 加入 `dockroll` 网络，upstream 写容器 IP，不再需要宿主机端口池
+- sites 根目录、`static/`、`secrets/` 都被挂载，发布站点只是切软链 + reload
+- nginx 自身镜像升级走 `singleton` 部署（`x-dockroll.strategy: singleton`）；容器替换期间有几秒端口空窗
+
 ### upstream 文件归属
 
 每个服务一份 `<upstream_dir>/<service>.conf`。dockroll 只管两条标记之间的 `server` 行，其余内容逐字节保留：
@@ -125,7 +158,11 @@ dockroll job <job_id>             # 部署进度
 dockroll logs api                 # 当前 slot 的 deploy.log 最后 50 行
 dockroll logs api --full -n 200   # 完整操作日志（dockroll.log）
 dockroll logs api -f              # 跟随
+dockroll nginx push api ./nginx/api --check https://api.example.com/   # 发布一版站点配置
+dockroll nginx status             # 查看各站点当前/上一版
+dockroll nginx rollback api       # 切回上一版
 dockroll nginx reload             # 在全局锁下校验（nginx -t）并重载 nginx
+ssh deploy@prod 'dockroll nginx secret put tls/api.key' < api.key   # 仅 stdin 输入，0600，不记日志
 dockroll upgrade                  # 用最新 release 替换两个二进制
 dockroll version
 ```
@@ -145,6 +182,10 @@ dockroll version
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/internal/nginx/reload` | 在全局 nginx 锁下执行 `nginx -t` 并重载（带外改配置后使用；与 upstream 写入、镜像切换共用锁） |
+| POST | `/internal/sites/{site}/push` | 请求体为 `conf/`、`static/` 的 tar(.gz)；生成 release、校验、conf 变化才 reload、可用 `?check=<url>` 探测。返回 release id |
+| POST | `/internal/sites/{site}/rollback` | 切回上一版 release、校验并重载 |
+| GET | `/internal/sites` | 各站点当前/上一版及已存 release 列表 |
+| PUT | `/internal/secrets/{name}` | 请求体为 secret 内容，以 0600 写入 `nginx.secrets_dir`；内容不进日志 |
 | POST | `/internal/deploy` | 请求体：`name`（必填）、`image`（覆盖主服务镜像；同一次请求里带了 `compose` 且其中有镜像时可省）、`compose`（标准 compose YAML，按服务落盘，后续部署可省）、`workdir`（可选绝对路径，用于相对路径 / `.env`，默认取落盘 compose 所在目录）。返回 `202` 与 `job_id`；同一服务并发部署返回 `409` |
 | GET | `/internal/jobs/{id}` | 部署进度：`status`、`step`、`error`、时间 |
 | GET | `/internal/services` | 服务及生效配置、当前容器、端点、运行状态 |
@@ -222,7 +263,12 @@ curl -s http://127.0.0.1:9000/internal/services
 | `auth_token` | 空 | API 令牌（仅回环允许为空）；也可用 `DOCKROLL_TOKEN` 环境变量 |
 | `docker_host` | `unix:///var/run/docker.sock` | 也可用 `DOCKER_HOST` 环境变量 |
 | `port_pool` | `30000-50000` | 宿主机端口池（仅 host 端口方案）；每次部署随机取空闲端口 |
-| `nginx.mode` | `auto` | `auto` 自动探测；或强制 `host` / `docker` |
+| `nginx.mode` | `auto` | `auto` 自动探测；或强制 `host` / `docker` / `managed` |
+| `nginx.image` | `nginx:stable-alpine` | `mode: managed` 使用的镜像（也是 singleton 镜像升级目标） |
+| `nginx.sites_dir` | `/var/lib/dockroll/sites` | 站点 release 宿主目录（`<site>/releases/<id>/` + `current` 软链）；managed 模式挂到 `/etc/nginx/dockroll/sites` |
+| `nginx.secrets_dir` | `/var/lib/dockroll/secrets` | 通过 API 写入的 secret 目录（0600）；managed 模式只读挂到 `/etc/nginx/dockroll/secrets` |
+| `nginx.bootstrap_dir` | `/var/lib/dockroll/nginx/bootstrap` | 托管容器稳定 `00-dockroll.conf` 的宿主目录（挂到 `/etc/nginx/conf.d`） |
+| `nginx.http_port` / `https_port` | `80` / `443` | 托管 nginx 对外发布的端口 |
 | `nginx.container` | 空 | 多个 nginx 容器时指定名称 |
 | `nginx.network` | 空 | nginx 容器多个网络时指定 |
 | `nginx.upstream_dir` | `/etc/nginx/upstreams` | upstream 目录，需被 nginx include |
