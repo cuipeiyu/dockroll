@@ -15,6 +15,12 @@
 - 权重观察期（默认 120s，新:旧 = 9:1），异常自动回滚
 - 状态与部署历史存 SQLite
 
+## 架构
+
+![dockroll 架构图](docs/architecture.zh.svg)
+
+每个流水线各自运行自己的 `dockroll` CLI，外部 CLI 是可选的：应用发布 CI 做蓝绿应用发布（`dockroll deploy`），站点配置 CI 做 nginx 站点配置发布（`dockroll nginx push`），都走 SSH relay。宿主机上另有一个本机 `dockroll` CLI，经控制 socket 驱动同一个 agent；外部管理 CLI 与 CI 一样走 SSH relay。任何客户端都不直接接触 Docker 和 nginx。镜像内容不经过 CLI：应用 CI 先把镜像 `docker push` 到镜像仓库，`dockroll deploy` 只传镜像 tag，由 Docker 引擎从仓库拉取。`dockroll-agent` 是唯一驱动 Docker 引擎、写入并重载 nginx upstream、记录部署状态的组件；客户端流量只经 nginx 反向代理进入应用。
+
 ## 工作流程
 
 `POST /internal/deploy`：
@@ -75,14 +81,7 @@ sudo ./install.sh --local ./dist/dockroll-linux-amd64
    }
    ```
 
-3. 公网触发部署：暴露钩子并设置 `auth_token`：
-
-   ```nginx
-   location = /internal/deploy {
-       proxy_pass http://127.0.0.1:9000;
-       proxy_set_header Authorization "Bearer <auth_token>";
-   }
-   ```
+3. 从 CI 或运维机经 SSH 触发部署（`dockroll --host`）；`127.0.0.1:9000` 保持只监听回环，不要暴露公网——TCP API 本身没有鉴权。
 
 ### 站点配置发布
 
@@ -139,16 +138,38 @@ upstream dockroll_api {
 
 ## CLI
 
-`dockroll` 是 CLI，`dockroll-agent` 是守护进程（`serve`，以及给 SSH forced-command 会话用的 `relay`）。守护进程在 `127.0.0.1:9000` 和 Unix 控制 socket `/run/dockroll/control.sock`（`control_socket`）上提供同一套 HTTP API。CLI 通过 HTTP 访问：地址取自配置 `control_url`（默认 `http://127.0.0.1:9000`；未设置时由 `listen` 推导到回环地址），token 取自 `auth_token`；`--url` / `--token` 与 `DOCKROLL_URL` / `DOCKROLL_TOKEN` 可覆盖两者。参数可以写在服务名前后任意位置。非回环目标必须带 token 且使用 `https://`，明文 `http://` 默认拒绝（除非设置 `allow_insecure: true`）。守护进程侧规则相同：`listen` 非回环却没有 `auth_token` 时拒绝启动。
+`dockroll` 是 CLI，`dockroll-agent` 是守护进程（`serve`，以及给 SSH forced-command 会话用的 `relay`）。守护进程在 `127.0.0.1:9000` 和 Unix 控制 socket `/run/dockroll/control.sock`（`control_socket`）上提供同一套 HTTP API。本机 CLI 默认走控制 socket（`--url`、`DOCKROLL_URL` 或显式 `control_url` 才改走回环 TCP）；远程使用走 SSH `--host user@host`。TCP API 自身没有鉴权且只监听回环；控制 socket 由 0660 `root:dockroll` 文件权限把关，SSH 本身就是认证。参数可以写在服务名前后任意位置。
 
-远程 CI 走 SSH、不开 TCP 端口：`--host user@host` 会执行 `ssh -T user@host dockroll-agent relay`，把同一套 HTTP API 经中继管道送进控制 socket，不经过 shell，守护进程保持只监听回环：
+远程 CI、外部管理 CLI 与运维机都走同一条 SSH 路子：`--host user@host` 执行 `ssh -T user@host dockroll-agent relay`，把同一套 HTTP API 经中继管道送进控制 socket，不经过 shell，守护进程保持只监听回环。同一套命令、参数和输出处处一致（每个客户端 key 在 `~dockroll/.ssh/authorized_keys` 占一行 forced-command）：
 
 ```bash
 # 目标机 ~dockroll/.ssh/authorized_keys 中加一行
 # command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@host
 
 dockroll deploy api --image ghcr.io/me/api:$SHA --host dockroll@prod --wait
+dockroll --host ops@prod services   # 外部管理 CLI 走 SSH
 ```
+
+#### CI 接入
+
+每台目标机、每个 CI 工程配置一次：
+
+1. 生成专用部署 key，把公钥加上 forced command 写进目标机 `/home/dockroll/.ssh/authorized_keys`：
+   ```bash
+   ssh-keygen -t ed25519 -N '' -C ci@dockroll -f ci_deploy
+   # authorized_keys 行：
+   # command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@dockroll
+   ```
+2. 把私钥和目标地址放进 CI secrets，例如 `DOCKROLL_SSH_KEY`（私钥全文）与 `DOCKROLL_HOST=dockroll@prod`。
+3. 流水线里落 key 并调用 CLI：
+   ```bash
+   install -d -m 700 ~/.ssh
+   printf '%s\n' "$DOCKROLL_SSH_KEY" > ~/.ssh/id_ed25519
+   chmod 600 ~/.ssh/id_ed25519
+   ./dockroll deploy api --image ghcr.io/me/api:$SHA --host "$DOCKROLL_HOST" --wait
+   ```
+
+`known_hosts` 不用预置（`StrictHostKeyChecking=accept-new` 首次连接自动记录）。私钥不能带 passphrase（CLI 用 `BatchMode=yes` 调 `ssh`），要带就先用 `ssh-agent` 加载。目标机可接受任意多把 key（每行一把）：CI 与运维机可以共用一把，也可以分开。
 
 ```bash
 # 首次部署：传 compose 文件（--compose - 从 stdin 读）；后续部署只需 --image
@@ -171,7 +192,7 @@ dockroll version
 
 - `--json`（`deploy` / `services` / `status` / `job`）输出原始 API 响应
 - `--wait` 跟随到部署结束、逐步打印 step；失败或超过 `--wait-timeout`（默认 15m）时退出码为 1
-- `logs` 读的是本机磁盘上的 slot 目录，只能在能访问 `/var/lib/dockroll` 的机器上用；远程请走 SSH
+- `logs` 读的是守护进程所在机器的本地磁盘上的 slot 目录（不走 `--host` 远程拉取）；请在宿主机上执行
 - `upgrade`（需要 root）下载当前平台的两个 release 二进制、按 `SHA256SUMS` 校验后一起原子替换 `/usr/local/bin/dockroll` 与 `/usr/local/bin/dockroll-agent`，不留上一版副本
   - 有部署进行中：写入空的 `dockroll.prev` 重启标记（不是旧二进制备份）。守护进程随即拒绝新部署（`503`），等活跃任务结束后退出，systemd 用新二进制拉起，新进程启动时删除该标记
   - 服务空闲：在终端询问是否 `systemctl restart dockroll`；拒绝或无终端则只打印手动命令。每次启动都会清理残留的 `dockroll.prev`
@@ -179,7 +200,7 @@ dockroll version
 
 ## 部署 API
 
-默认监听 `127.0.0.1:9000`。设置 `auth_token` 后需带 `Authorization: Bearer <token>` 或 `X-Dockroll-Token`；`listen` 为非回环地址且没有 token 时守护进程拒绝启动。
+默认监听 `127.0.0.1:9000`；`listen` 为非回环地址时守护进程拒绝启动。API 本身没有鉴权：本机工具走回环或控制 socket，远程调用方走 SSH relay（`--host`）。`GET /healthz` 返回版本号用于本机探活。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -257,12 +278,10 @@ curl -s http://127.0.0.1:9000/internal/services
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| `listen` | `127.0.0.1:9000` | HTTP 监听地址；非回环必须设置 `auth_token` |
+| `listen` | `127.0.0.1:9000` | HTTP 监听地址（仅回环；非回环拒绝启动） |
 | `control_socket` | `/run/dockroll/control.sock` | 本机 CLI 与 SSH 中继使用的 Unix socket；设为 `off` 关闭 |
-| `control_url` | `http://127.0.0.1:9000` | CLI 连接的地址；未设置时由 `listen` 推导到回环地址。非回环目标必须带 token 且用 `https://`（或 `allow_insecure: true`）。也可用 `DOCKROLL_URL` 环境变量 |
-| `allow_insecure` | `false` | 允许 CLI 以明文 `http://` 连接非回环 `control_url`（仍需 token） |
+| `control_url` | `http://127.0.0.1:9000` | 本机 CLI 不走控制 socket 时使用的回环 TCP 地址；显式设置后改走 TCP。远程目标用 `--host`（SSH）。也可用 `DOCKROLL_URL` 环境变量 |
 | `db_path` | `/var/lib/dockroll/dockroll.db` | SQLite 文件；其所在目录同时存放 `compose/` 与 `slots/` |
-| `auth_token` | 空 | API 令牌（仅回环允许为空）；也可用 `DOCKROLL_TOKEN` 环境变量 |
 | `docker_host` | `unix:///var/run/docker.sock` | 也可用 `DOCKER_HOST` 环境变量 |
 | `port_pool` | `30000-50000` | 宿主机端口池（仅 host 端口方案）；每次部署随机取空闲端口 |
 | `nginx.mode` | `auto` | `auto` 自动探测；或强制 `host` / `docker` / `managed` |

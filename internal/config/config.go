@@ -17,9 +17,8 @@ type Config struct {
 	Listen        string             `yaml:"listen"`
 	ControlSocket string             `yaml:"control_socket"`
 	ControlURL    string             `yaml:"control_url"`
-	AllowInsecure bool               `yaml:"allow_insecure"`
+	ControlURLSet bool               `yaml:"-"` // control_url came from the config file or DOCKROLL_URL
 	DBPath        string             `yaml:"db_path"`
-	AuthToken     string             `yaml:"auth_token"`
 	DockerHost    string             `yaml:"docker_host"`
 	PortPool      string             `yaml:"port_pool"`
 	Defaults      Defaults           `yaml:"defaults"`
@@ -120,6 +119,12 @@ func Load(path string, ov Overrides) (*Config, error) {
 			if err := yaml.Unmarshal(data, cfg); err != nil {
 				return nil, fmt.Errorf("parse %s: %w", path, err)
 			}
+			var explicit struct {
+				ControlURL *string `yaml:"control_url"`
+			}
+			if err := yaml.Unmarshal(data, &explicit); err == nil && explicit.ControlURL != nil && strings.TrimSpace(*explicit.ControlURL) != "" {
+				cfg.ControlURLSet = true
+			}
 		case !os.IsNotExist(err):
 			return nil, err
 		}
@@ -129,11 +134,9 @@ func Load(path string, ov Overrides) (*Config, error) {
 	if v := os.Getenv("DOCKER_HOST"); v != "" && ov.DockerHost == "" {
 		cfg.DockerHost = v
 	}
-	if v := os.Getenv("DOCKROLL_TOKEN"); v != "" {
-		cfg.AuthToken = v
-	}
 	if v := os.Getenv("DOCKROLL_URL"); v != "" {
 		cfg.ControlURL = v
+		cfg.ControlURLSet = true
 	}
 	if ov.Listen != "" {
 		cfg.Listen = ov.Listen
@@ -306,45 +309,34 @@ func (c *Config) ListenIsLoopback() bool {
 	return IsLoopbackHost(host)
 }
 
-// ValidateServer enforces the daemon-side rule: a non-loopback listen address
-// requires an API token, so an accidentally public daemon is never unauthenticated.
+// ValidateServer enforces the daemon-side rule: the HTTP API has no
+// authentication of its own, so it may only bind a loopback address. Remote
+// access goes through SSH (dockroll --host user@host), which pipes the same
+// API into the 0660 root:dockroll control socket.
 func (c *Config) ValidateServer() error {
 	if _, _, err := net.SplitHostPort(strings.TrimSpace(c.Listen)); err != nil {
 		return fmt.Errorf("invalid listen address %q: %v", c.Listen, err)
 	}
-	if c.ListenIsLoopback() {
-		return nil
-	}
-	if strings.TrimSpace(c.AuthToken) == "" {
-		return fmt.Errorf("listen %s is not loopback but auth_token is empty; "+
-			"set auth_token in the config (or DOCKROLL_TOKEN), e.g. openssl rand -hex 24", c.Listen)
+	if !c.ListenIsLoopback() {
+		return fmt.Errorf("listen %s must be a loopback address; the TCP API has no authentication, use --host user@host over SSH for remote access", c.Listen)
 	}
 	return nil
 }
 
-// ValidateControlURL enforces the client-side rule for the control endpoint:
-// non-loopback targets must carry a token and must use https unless
-// allow_insecure is explicitly set.
-func ValidateControlURL(base, token string, allowInsecure bool) error {
+// ValidateControlURL checks an explicit TCP control endpoint. Direct TCP is
+// loopback-only: the API is unauthenticated, so remote targets must go through
+// SSH (dockroll --host user@host).
+func ValidateControlURL(base string) error {
 	u, err := url.Parse(base)
 	if err != nil || u.Host == "" {
-		return fmt.Errorf("invalid control URL %q: need http(s)://host:port", base)
+		return fmt.Errorf("invalid control URL %q: need http://host:port", base)
 	}
-	switch u.Scheme {
-	case "http", "https":
-	default:
-		return fmt.Errorf("invalid control URL %q: unsupported scheme %q (need http or https)", base, u.Scheme)
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("invalid control URL %q: unsupported scheme %q (need http)", base, u.Scheme)
 	}
-	if IsLoopbackHost(u.Hostname()) {
-		return nil
-	}
-	if strings.TrimSpace(token) == "" {
-		return fmt.Errorf("control URL %s is not loopback and no token is set: "+
-			"pass --token, set auth_token in the config, or set DOCKROLL_TOKEN", base)
-	}
-	if u.Scheme != "https" && !allowInsecure {
-		return fmt.Errorf("refusing plain http:// to non-loopback host %s (the token would be sent in clear): "+
-			"use https:// or an SSH tunnel, or set allow_insecure: true in the config", u.Hostname())
+	if !IsLoopbackHost(u.Hostname()) {
+		return fmt.Errorf("non-loopback control URL %s is not supported (the TCP API has no authentication); "+
+			"use --host user@host over SSH instead", base)
 	}
 	return nil
 }

@@ -15,6 +15,12 @@ A zero-downtime deployment daemon for single-host Docker: takes a standard docke
 - Weighted canary window (default 120s, new:old = 9:1) with automatic rollback
 - State and deployment history in SQLite
 
+## Architecture
+
+![dockroll architecture](docs/architecture.svg)
+
+Each pipeline runs its own `dockroll` CLI; the external CLIs are optional. The app CI does blue-green app releases (`dockroll deploy`), the site CI does nginx site config releases (`dockroll nginx push`), both over SSH relay. An on-host `dockroll` CLI drives the same agent locally over the control socket; external management CLIs use the same SSH relay path as CI. No client touches Docker or nginx directly. Image bytes never travel through the CLI: the app CI pushes them to a registry and `dockroll deploy` only sends the image tag, which the Docker engine pulls from the registry. `dockroll-agent` is the only component that drives the Docker engine, writes and reloads the nginx upstreams, and records deployment state; clients reach the app only through nginx.
+
 ## How a deployment works
 
 `POST /internal/deploy`:
@@ -75,14 +81,7 @@ sudo ./install.sh --local ./dist/dockroll-linux-amd64
    }
    ```
 
-3. To trigger deploys from the public internet, expose the hook and set `auth_token`:
-
-   ```nginx
-   location = /internal/deploy {
-       proxy_pass http://127.0.0.1:9000;
-       proxy_set_header Authorization "Bearer <auth_token>";
-   }
-   ```
+3. Trigger deploys from CI or an ops machine over SSH (`dockroll --host`); keep `127.0.0.1:9000` loopback-only and do not expose it publicly. The TCP API has no authentication of its own.
 
 ### Site config releases
 
@@ -139,16 +138,38 @@ upstream dockroll_api {
 
 ## CLI
 
-`dockroll` is the CLI; `dockroll-agent` is the daemon (`serve`, plus `relay` for SSH forced-command sessions). The daemon serves the same HTTP API on `127.0.0.1:9000` and on the unix control socket `/run/dockroll/control.sock` (`control_socket`). The CLI talks to it over HTTP: the endpoint comes from `control_url` in the config (default `http://127.0.0.1:9000`; unset derives it from `listen`), and the token from `auth_token`; `--url` / `--token` and `DOCKROLL_URL` / `DOCKROLL_TOKEN` override both. Flags may appear before or after the service name. Remote targets (anything not loopback) must carry a token and use `https://`; plain `http://` is refused unless `allow_insecure: true` is set. The daemon applies the same rule: a non-loopback `listen` without `auth_token` refuses to start.
+`dockroll` is the CLI; `dockroll-agent` is the daemon (`serve`, plus `relay` for SSH forced-command sessions). The daemon serves the same HTTP API on `127.0.0.1:9000` and on the unix control socket `/run/dockroll/control.sock` (`control_socket`). The on-host CLI connects to that socket by default (`--url`, `DOCKROLL_URL`, or an explicit `control_url` switch it to loopback TCP). Remote use goes through SSH with `--host user@host`. The TCP API has no authentication of its own and only listens on loopback; the control socket is gated by its 0660 `root:dockroll` permissions, and SSH is its own authentication. Flags may appear before or after the service name.
 
-Remote CI uses SSH instead of opening a TCP port. `--host user@host` starts `ssh -T user@host dockroll-agent relay`, which pipes the same HTTP API into the control socket; no shell is involved and the daemon stays loopback-only:
+Remote CI, external management CLIs and operations workstations all use the same SSH path: `--host user@host` starts `ssh -T user@host dockroll-agent relay`, which pipes the same HTTP API into the control socket; no shell is involved and the daemon stays loopback-only. The same commands, flags and output work everywhere (one forced-command line in `~dockroll/.ssh/authorized_keys` per client key):
 
 ```bash
 # on the target: add to ~dockroll/.ssh/authorized_keys
 # command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@host
 
 dockroll deploy api --image ghcr.io/me/api:$SHA --host dockroll@prod --wait
+dockroll --host ops@prod services   # external management CLI over SSH
 ```
+
+#### CI setup
+
+Once per target and CI project:
+
+1. Create a dedicated deploy key and add its public half to the target's `~dockroll/.ssh/authorized_keys` with the forced command:
+   ```bash
+   ssh-keygen -t ed25519 -N '' -C ci@dockroll -f ci_deploy
+   # authorized_keys line:
+   # command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@dockroll
+   ```
+2. Store the private key and the target in CI secrets, e.g. `DOCKROLL_SSH_KEY` (file contents) and `DOCKROLL_HOST=dockroll@prod`.
+3. In the pipeline, materialize the key and call the CLI:
+   ```bash
+   install -d -m 700 ~/.ssh
+   printf '%s\n' "$DOCKROLL_SSH_KEY" > ~/.ssh/id_ed25519
+   chmod 600 ~/.ssh/id_ed25519
+   ./dockroll deploy api --image ghcr.io/me/api:$SHA --host "$DOCKROLL_HOST" --wait
+   ```
+
+`known_hosts` needs no seeding (`StrictHostKeyChecking=accept-new` records the host key on first connect). The key must have no passphrase (the CLI runs `ssh` with `BatchMode=yes`), or be loaded into `ssh-agent` first. A target accepts any number of keys (one line each): CI and ops machines can share one key or use separate ones.
 
 ```bash
 # First deploy: send the compose file (or --compose - for stdin); later deploys only need --image
@@ -171,7 +192,7 @@ dockroll version
 
 - `--json` on `deploy` / `services` / `status` / `job` prints the raw API response
 - `--wait` follows the job, prints each step, and exits 1 when the deployment fails or `--wait-timeout` (default 15m) expires
-- `logs` reads the slot directory on the local disk, so it only works where `/var/lib/dockroll` is reachable; use SSH for remote hosts
+- `logs` reads the slot directory on the daemon host's local disk (it does not fetch logs over `--host`); run it on the daemon host
 - `upgrade` (needs root) downloads both release binaries for this platform, verifies them against `SHA256SUMS` and swaps `/usr/local/bin/dockroll` and `/usr/local/bin/dockroll-agent` atomically; no previous copy is kept
   - deployments in progress: writes an empty `dockroll.prev` restart marker (not a backup binary). The daemon then rejects new deployments (`503`), exits once the active jobs finish, systemd restarts it on the new binary, and the new process deletes the marker on startup
   - idle service: asks on the terminal before `systemctl restart dockroll`; declining or having no terminal leaves the manual command. A leftover `dockroll.prev` is removed on every start
@@ -179,7 +200,7 @@ dockroll version
 
 ## Deploy API
 
-Listens on `127.0.0.1:9000` by default. With `auth_token` set, requests need `Authorization: Bearer <token>` or `X-Dockroll-Token`; a non-loopback listen address without a token refuses to start.
+Listens on `127.0.0.1:9000` by default; a non-loopback `listen` is rejected at startup. The API has no authentication: local tools use it on loopback or the control socket, remote callers come through the SSH relay (`--host`). `GET /healthz` returns the version for local probes.
 
 | Method | Path | Description |
 |---|---|---|
@@ -257,12 +278,10 @@ The config file is optional (`/etc/dockroll/config.yaml`); built-in defaults app
 
 | Key | Default | Description |
 |---|---|---|
-| `listen` | `127.0.0.1:9000` | HTTP listen address; non-loopback requires `auth_token` |
+| `listen` | `127.0.0.1:9000` | HTTP listen address (loopback only; non-loopback is rejected) |
 | `control_socket` | `/run/dockroll/control.sock` | Unix socket for local CLI and SSH relay sessions; set `off` to disable |
-| `control_url` | `http://127.0.0.1:9000` | Endpoint the CLI connects to; unset derives it from `listen` on loopback. Non-loopback targets need a token and `https://` (or `allow_insecure: true`). `DOCKROLL_URL` env var works too |
-| `allow_insecure` | `false` | Allow plain `http://` to a non-loopback `control_url` (token still required) |
+| `control_url` | `http://127.0.0.1:9000` | Loopback TCP endpoint for the local CLI when not using the control socket; setting it explicitly forces TCP. Remote targets use `--host` (SSH). `DOCKROLL_URL` env var works too |
 | `db_path` | `/var/lib/dockroll/dockroll.db` | SQLite file; its directory also stores `compose/` and `slots/` |
-| `auth_token` | empty | API token (empty only allowed on loopback); `DOCKROLL_TOKEN` env var works too |
 | `docker_host` | `unix:///var/run/docker.sock` | `DOCKER_HOST` env var works too |
 | `port_pool` | `30000-50000` | Host port pool (host-port scheme); a random free port is picked per deploy |
 | `nginx.mode` | `auto` | `auto` detect; or force `host` / `docker` / `managed` |

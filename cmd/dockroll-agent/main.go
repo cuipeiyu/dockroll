@@ -137,10 +137,6 @@ func runServe(args []string) {
 	if err := cfg.ValidateServer(); err != nil {
 		fatalf("%v", err)
 	}
-	if !cfg.ListenIsLoopback() {
-		logger.Warn("listening on a non-loopback address over plain HTTP; terminate TLS in front of it or use an SSH tunnel",
-			"listen", cfg.Listen)
-	}
 
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
@@ -210,7 +206,7 @@ func runServe(args []string) {
 	dep.Reconcile(ctx)
 
 	siteMgr := sites.New(cfg.Nginx.SitesDir, cfg.Nginx.SecretsDir, ng, logger)
-	handler := server.New(cfg, st, dep, siteMgr, logger, version)
+	handler := server.New(st, dep, siteMgr, logger, version)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,

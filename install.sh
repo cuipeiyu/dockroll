@@ -355,10 +355,8 @@ if [ ! -f "$CONFIG_FILE" ]; then
 # dockroll config. Every key is optional; the values below are the defaults.
 # listen: 127.0.0.1:9000
 # control_socket: /run/dockroll/control.sock   # local CLI + SSH relay; "off" disables
-# control_url: http://127.0.0.1:9000   # CLI endpoint; remote needs auth_token + https
-# allow_insecure: false               # permit plain http to a non-loopback control_url
+# control_url: http://127.0.0.1:9000   # force loopback TCP for local CLI (default: control socket; remote: --host SSH)
 # db_path: /var/lib/dockroll/dockroll.db
-# auth_token: ""            # required for remote listen/control_url; empty is loopback-only
 # docker_host: unix:///var/run/docker.sock
 # port_pool: "30000-50000"  # host-port scheme; random free port picked per deploy
 # nginx:

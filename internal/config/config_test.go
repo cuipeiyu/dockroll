@@ -1,6 +1,10 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestZeroConfigDefaults(t *testing.T) {
 	cfg, err := Load("/nonexistent/config.yaml", Overrides{})
@@ -51,8 +55,8 @@ func TestControlURLDerivationAndEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ControlURL != "http://127.0.0.1:9000" || cfg.AllowInsecure {
-		t.Fatalf("defaults: %q insecure=%v", cfg.ControlURL, cfg.AllowInsecure)
+	if cfg.ControlURL != "http://127.0.0.1:9000" {
+		t.Fatalf("defaults: %q", cfg.ControlURL)
 	}
 
 	t.Setenv("DOCKROLL_URL", "https://deploy.example.com:9000")
@@ -65,50 +69,77 @@ func TestControlURLDerivationAndEnv(t *testing.T) {
 	}
 }
 
+func TestControlURLExplicitFlag(t *testing.T) {
+	cfg, err := Load("/nonexistent/config.yaml", Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ControlURLSet {
+		t.Fatal("default control_url must not count as explicit")
+	}
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("control_url: http://127.0.0.1:7777\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(path, Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.ControlURLSet || cfg.ControlURL != "http://127.0.0.1:7777" {
+		t.Fatalf("file control_url: set=%v url=%q", cfg.ControlURLSet, cfg.ControlURL)
+	}
+
+	t.Setenv("DOCKROLL_URL", "http://127.0.0.1:8888")
+	cfg, err = Load("/nonexistent/config.yaml", Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.ControlURLSet || cfg.ControlURL != "http://127.0.0.1:8888" {
+		t.Fatalf("env control_url: set=%v url=%q", cfg.ControlURLSet, cfg.ControlURL)
+	}
+}
+
 func TestValidateServer(t *testing.T) {
 	cases := []struct {
-		listen, token string
-		wantErr       bool
+		listen  string
+		wantErr bool
 	}{
-		{"127.0.0.1:9000", "", false},
-		{"[::1]:9000", "", false},
-		{"localhost:9000", "", false},
-		{"0.0.0.0:9000", "", true},
-		{":9000", "", true},
-		{"10.1.2.3:9000", "", true},
-		{"0.0.0.0:9000", "secret", false},
-		{"not-an-addr", "secret", true},
+		{"127.0.0.1:9000", false},
+		{"[::1]:9000", false},
+		{"localhost:9000", false},
+		{"0.0.0.0:9000", true},
+		{":9000", true},
+		{"10.1.2.3:9000", true},
+		{"not-an-addr", true},
 	}
 	for _, tc := range cases {
-		c := &Config{Listen: tc.listen, AuthToken: tc.token}
+		c := &Config{Listen: tc.listen}
 		err := c.ValidateServer()
 		if (err != nil) != tc.wantErr {
-			t.Fatalf("listen=%q token=%q err=%v wantErr=%v", tc.listen, tc.token, err, tc.wantErr)
+			t.Fatalf("listen=%q err=%v wantErr=%v", tc.listen, err, tc.wantErr)
 		}
 	}
 }
 
 func TestValidateControlURL(t *testing.T) {
 	cases := []struct {
-		url, token    string
-		allowInsecure bool
-		wantErr       bool
+		url     string
+		wantErr bool
 	}{
-		{"http://127.0.0.1:9000", "", false, false},
-		{"http://localhost:9000", "", false, false},
-		{"http://[::1]:9000", "", false, false},
-		{"https://10.0.0.5:9000", "tok", false, false},
-		{"https://10.0.0.5:9000", "", false, true},
-		{"http://10.0.0.5:9000", "tok", false, true},
-		{"http://10.0.0.5:9000", "tok", true, false},
-		{"http://10.0.0.5:9000", "", true, true},
-		{"ftp://10.0.0.5:9000", "tok", true, true},
-		{"not a url", "tok", true, true},
+		{"http://127.0.0.1:9000", false},
+		{"http://localhost:9000", false},
+		{"http://[::1]:9000", false},
+		{"http://10.0.0.5:9000", true},
+		{"https://10.0.0.5:9000", true},
+		{"https://deploy.example.com:9000", true},
+		{"ftp://127.0.0.1:9000", true},
+		{"not a url", true},
 	}
 	for _, tc := range cases {
-		err := ValidateControlURL(tc.url, tc.token, tc.allowInsecure)
+		err := ValidateControlURL(tc.url)
 		if (err != nil) != tc.wantErr {
-			t.Fatalf("url=%q token=%q insecure=%v err=%v wantErr=%v", tc.url, tc.token, tc.allowInsecure, err, tc.wantErr)
+			t.Fatalf("url=%q err=%v wantErr=%v", tc.url, err, tc.wantErr)
 		}
 	}
 }

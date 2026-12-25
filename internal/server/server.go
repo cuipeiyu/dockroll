@@ -3,7 +3,6 @@ package server
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,14 +11,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cuipeiyu/dockroll/internal/config"
 	"github.com/cuipeiyu/dockroll/internal/deployer"
 	"github.com/cuipeiyu/dockroll/internal/sites"
 	"github.com/cuipeiyu/dockroll/internal/store"
 )
 
 type Server struct {
-	cfg     *config.Config
 	st      *store.Store
 	dep     *deployer.Deployer
 	sites   *sites.Manager
@@ -27,8 +24,8 @@ type Server struct {
 	version string
 }
 
-func New(cfg *config.Config, st *store.Store, dep *deployer.Deployer, siteMgr *sites.Manager, log *slog.Logger, version string) http.Handler {
-	s := &Server{cfg: cfg, st: st, dep: dep, sites: siteMgr, log: log, version: version}
+func New(st *store.Store, dep *deployer.Deployer, siteMgr *sites.Manager, log *slog.Logger, version string) http.Handler {
+	s := &Server{st: st, dep: dep, sites: siteMgr, log: log, version: version}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /internal/deploy", s.handleDeploy)
 	mux.HandleFunc("GET /internal/jobs/{id}", s.handleJob)
@@ -54,25 +51,7 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-func (s *Server) authorized(r *http.Request) bool {
-	want := s.cfg.AuthToken
-	if want == "" {
-		return true
-	}
-	got := r.Header.Get("X-Dockroll-Token")
-	if got == "" {
-		if a := r.Header.Get("Authorization"); len(a) > 7 && strings.EqualFold(a[:7], "bearer ") {
-			got = strings.TrimSpace(a[7:])
-		}
-	}
-	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
-}
-
 func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
 	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 	raw, _ := io.ReadAll(r.Body)
 
@@ -142,10 +121,6 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
 	id := r.PathValue("id")
 	d, err := s.st.GetDeployment(id)
 	if errors.Is(err, store.ErrNotFound) {
@@ -160,10 +135,6 @@ func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleServices(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
 	svcs, err := s.dep.ListServices(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -173,10 +144,6 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleActive(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
 	jobs, err := s.dep.ListActiveDeployments()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -186,10 +153,6 @@ func (s *Server) handleActive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleNginxReload(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	if err := s.dep.ReloadNginx(ctx); err != nil {
@@ -200,10 +163,6 @@ func (s *Server) handleNginxReload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSitePush(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
 	if s.sites == nil {
 		writeErr(w, http.StatusServiceUnavailable, "site manager is not configured")
 		return
@@ -220,10 +179,6 @@ func (s *Server) handleSitePush(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSiteRollback(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
 	if s.sites == nil {
 		writeErr(w, http.StatusServiceUnavailable, "site manager is not configured")
 		return
@@ -240,10 +195,6 @@ func (s *Server) handleSiteRollback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSites(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
 	if s.sites == nil {
 		writeErr(w, http.StatusServiceUnavailable, "site manager is not configured")
 		return
@@ -257,10 +208,6 @@ func (s *Server) handleSites(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSecretPut(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
 	if s.sites == nil {
 		writeErr(w, http.StatusServiceUnavailable, "site manager is not configured")
 		return

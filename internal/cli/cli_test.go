@@ -65,22 +65,78 @@ func TestDialAddr(t *testing.T) {
 
 func TestNewAPIClientFromConfig(t *testing.T) {
 	cfg := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(cfg, []byte("listen: 0.0.0.0:9123\nauth_token: secret\n"), 0o644); err != nil {
+	body := "listen: 127.0.0.1:9123\ncontrol_socket: /nonexistent/control.sock\n"
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	c, err := newAPIClient(cfg, "", "", "")
+	c, err := newAPIClient(cfg, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.base != "http://127.0.0.1:9123" || c.token != "secret" {
-		t.Fatalf("base=%q token=%q", c.base, c.token)
+	if c.base != "http://127.0.0.1:9123" {
+		t.Fatalf("base=%q", c.base)
 	}
-	c, err = newAPIClient(cfg, "127.0.0.1:7777/", "override", "")
+	c, err = newAPIClient(cfg, "127.0.0.1:7777/", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.base != "http://127.0.0.1:7777" || c.token != "override" {
-		t.Fatalf("override: base=%q token=%q", c.base, c.token)
+	if c.base != "http://127.0.0.1:7777" {
+		t.Fatalf("override: base=%q", c.base)
+	}
+}
+
+func TestNewAPIClientUsesControlSocketByDefault(t *testing.T) {
+	// A short directory: unix socket paths have a tight length limit.
+	dir, err := os.MkdirTemp("/tmp", "drsock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "c.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	cfg := filepath.Join(dir, "config.yaml")
+	body := "control_socket: " + sock + "\ndb_path: \"" + filepath.Join(dir, "dockroll.db") + "\"\n"
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := newAPIClient(cfg, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.base != "http://dockroll.internal" {
+		t.Fatalf("socket client: base=%q", c.base)
+	}
+
+	// An explicit control_url keeps using TCP, not the socket.
+	body += "control_url: http://127.0.0.1:7777\n"
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, err = newAPIClient(cfg, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.base != "http://127.0.0.1:7777" {
+		t.Fatalf("explicit control_url: base=%q", c.base)
+	}
+
+	// An explicit --url also keeps using TCP.
+	c, err = newAPIClient(cfg, "http://127.0.0.1:8888", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.base != "http://127.0.0.1:8888" {
+		t.Fatalf("explicit --url: base=%q", c.base)
+	}
+
+	// A non-loopback target is refused: remote daemons are reached via --host SSH.
+	if _, err := newAPIClient(cfg, "http://10.0.0.5:9000", ""); err == nil || !strings.Contains(err.Error(), "SSH") {
+		t.Fatalf("remote --url should be refused: %v", err)
 	}
 }
 
@@ -90,15 +146,11 @@ func TestServicesTableAndJSON(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		if r.Header.Get("Authorization") != "Bearer tok" {
-			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-			return
-		}
 		_, _ = w.Write([]byte(fixtureServices))
 	}))
 	defer srv.Close()
 
-	code, out, errb := runCLI(t, "", "services", "--url", srv.URL, "--config", "/nonexistent/config.yaml", "--token", "tok")
+	code, out, errb := runCLI(t, "", "services", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" {
 		t.Fatalf("code=%d stderr=%q", code, errb)
 	}
@@ -108,17 +160,12 @@ func TestServicesTableAndJSON(t *testing.T) {
 		}
 	}
 
-	code, out, errb = runCLI(t, "", "services", "--json", "--url", srv.URL, "--config", "/nonexistent/config.yaml", "--token", "tok")
+	code, out, errb = runCLI(t, "", "services", "--json", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" {
 		t.Fatalf("json: code=%d stderr=%q", code, errb)
 	}
 	if !strings.Contains(out, `"current_container": "cid-123"`) || !strings.Contains(out, `"slot_dir": "/tmp/dockroll-slots/api-30001"`) {
 		t.Fatalf("json output:\n%s", out)
-	}
-
-	code, _, errb = runCLI(t, "", "services", "--url", srv.URL, "--config", "/nonexistent/config.yaml", "--token", "wrong")
-	if code != 1 || !strings.Contains(errb, "unauthorized") {
-		t.Fatalf("expected 401 failure, code=%d stderr=%q", code, errb)
 	}
 }
 
@@ -160,10 +207,6 @@ func TestDeployWaitSuccess(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/internal/deploy":
-			if r.Header.Get("Authorization") != "Bearer tok" {
-				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-				return
-			}
 			_ = jsonDecodeBody(r, &gotBody)
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = w.Write([]byte(`{"job_id":"j1","service":"api","image":"app:2","status":"queued"}`))
@@ -186,7 +229,7 @@ func TestDeployWaitSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, out, errb := runCLI(t, "", "deploy", "api", "--image", "app:2", "--compose", composeFile,
-		"--workdir", "/srv/api", "--wait", "--url", srv.URL, "--config", "/nonexistent/config.yaml", "--token", "tok")
+		"--workdir", "/srv/api", "--wait", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" {
 		t.Fatalf("code=%d stderr=%q stdout=%q", code, errb, out)
 	}
@@ -607,38 +650,25 @@ func TestNewAPIClientControlURLAndRemoteGuards(t *testing.T) {
 
 	// control_url in config wins over listen.
 	cfg := cfgWith("listen: 127.0.0.1:9123\ncontrol_url: http://127.0.0.1:9555\n")
-	c, err := newAPIClient(cfg, "", "", "")
+	c, err := newAPIClient(cfg, "", "")
 	if err != nil || c.base != "http://127.0.0.1:9555" {
 		t.Fatalf("control_url: base=%q err=%v", c.base, err)
 	}
 
-	// Remote https endpoint needs a token.
-	cfg = cfgWith("control_url: https://deploy.example.com:9000\n")
-	if _, err := newAPIClient(cfg, "", "", ""); err == nil || !strings.Contains(err.Error(), "no token") {
-		t.Fatalf("https without token: %v", err)
+	// Direct TCP is loopback-only: remote targets must use --host over SSH.
+	for _, body := range []string{
+		"control_url: https://deploy.example.com:9000\n",
+		"control_url: http://10.0.0.5:9000\n",
+	} {
+		if _, err := newAPIClient(cfgWith(body), "", ""); err == nil || !strings.Contains(err.Error(), "SSH") {
+			t.Fatalf("remote control_url %q should be refused: %v", body, err)
+		}
 	}
-	c, err = newAPIClient(cfg, "", "tok", "")
-	if err != nil || c.base != "https://deploy.example.com:9000" || c.token != "tok" {
-		t.Fatalf("https with token: base=%q token=%q err=%v", c.base, c.token, err)
+	if _, err := newAPIClient(cfgWith(""), "http://10.0.0.5:9000", ""); err == nil || !strings.Contains(err.Error(), "SSH") {
+		t.Fatalf("remote --url should be refused: %v", err)
 	}
-
-	// Plain http to a remote host is refused unless allow_insecure is set.
-	cfg = cfgWith("control_url: http://10.0.0.5:9000\nauth_token: tok\n")
-	if _, err := newAPIClient(cfg, "", "", ""); err == nil || !strings.Contains(err.Error(), "refusing plain http") {
-		t.Fatalf("remote http: %v", err)
-	}
-	cfg = cfgWith("control_url: http://10.0.0.5:9000\nauth_token: tok\nallow_insecure: true\n")
-	c, err = newAPIClient(cfg, "", "", "")
-	if err != nil || c.base != "http://10.0.0.5:9000" {
-		t.Fatalf("allow_insecure: base=%q err=%v", c.base, err)
-	}
-
-	// --url override is validated the same way.
-	if _, err := newAPIClient(cfgWith(""), "http://10.0.0.5:9000", "", ""); err == nil || !strings.Contains(err.Error(), "no token") {
-		t.Fatalf("remote --url without token: %v", err)
-	}
-	if c, err := newAPIClient(cfgWith(""), "https://10.0.0.5:9000", "tok", ""); err != nil || c.base != "https://10.0.0.5:9000" {
-		t.Fatalf("remote --url with token: %v", err)
+	if _, err := newAPIClient(cfgWith(""), "ftp://127.0.0.1:9000", ""); err == nil {
+		t.Fatal("unsupported scheme should be refused")
 	}
 }
 
@@ -667,10 +697,6 @@ func TestSSHArgsAndRemoteClient(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		if r.Header.Get("Authorization") != "Bearer tok" {
-			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-			return
-		}
 		_, _ = w.Write([]byte(fixtureServices))
 	}))
 	defer srv.Close()
@@ -694,7 +720,7 @@ func TestSSHArgsAndRemoteClient(t *testing.T) {
 		return client, nil
 	}
 
-	code, out, errb := runCLI(t, "", "services", "--host", "deploy@prod", "--config", "/nonexistent/config.yaml", "--token", "tok")
+	code, out, errb := runCLI(t, "", "services", "--host", "deploy@prod", "--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" || !strings.Contains(out, "api") {
 		t.Fatalf("remote services: code=%d out=%q err=%q", code, out, errb)
 	}
@@ -742,21 +768,13 @@ func TestNginxReload(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		if r.Header.Get("Authorization") != "Bearer tok" {
-			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-			return
-		}
 		_, _ = w.Write([]byte(`{"status":"reloaded"}`))
 	}))
 	defer srv.Close()
 
-	code, out, errb := runCLI(t, "", "nginx", "reload", "--url", srv.URL, "--config", "/nonexistent/config.yaml", "--token", "tok")
+	code, out, errb := runCLI(t, "", "nginx", "reload", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" || !strings.Contains(out, "validated and reloaded") {
 		t.Fatalf("code=%d out=%q err=%q", code, out, errb)
-	}
-	code, _, errb = runCLI(t, "", "nginx", "reload", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
-	if code != 1 || !strings.Contains(errb, "unauthorized") {
-		t.Fatalf("code=%d err=%q", code, errb)
 	}
 	code, _, errb = runCLI(t, "", "nginx", "bogus")
 	if code != 1 || !strings.Contains(errb, "unknown nginx subcommand") {
