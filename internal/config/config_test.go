@@ -11,11 +11,8 @@ func TestZeroConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Listen != "127.0.0.1:9000" || cfg.Nginx.Mode != "auto" || cfg.PortPool != "30000-50000" {
+	if cfg.Listen != DefaultListen || cfg.Nginx.Mode != "auto" || cfg.PortPool != "30000-50000" {
 		t.Fatalf("unexpected defaults: %+v", cfg)
-	}
-	if cfg.ControlURL != "http://127.0.0.1:9000" {
-		t.Fatalf("control_url default = %q", cfg.ControlURL)
 	}
 	if cfg.Defaults.CanarySeconds != 120 || cfg.Defaults.WeightNew != 9 || cfg.Defaults.WeightOld != 1 {
 		t.Fatalf("unexpected default weights/window: %+v", cfg.Defaults)
@@ -42,61 +39,21 @@ func TestParsePortPool(t *testing.T) {
 	}
 }
 
-func TestControlURLDerivationAndEnv(t *testing.T) {
-	cfg, err := Load("/nonexistent/config.yaml", Overrides{Listen: "0.0.0.0:9123"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.ControlURL != "http://127.0.0.1:9123" {
-		t.Fatalf("derived control_url = %q", cfg.ControlURL)
-	}
-
-	cfg, err = Load("/nonexistent/config.yaml", Overrides{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.ControlURL != "http://127.0.0.1:9000" {
-		t.Fatalf("defaults: %q", cfg.ControlURL)
-	}
-
-	t.Setenv("DOCKROLL_URL", "https://deploy.example.com:9000")
-	cfg, err = Load("/nonexistent/config.yaml", Overrides{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.ControlURL != "https://deploy.example.com:9000" {
-		t.Fatalf("env control_url = %q", cfg.ControlURL)
-	}
-}
-
-func TestControlURLExplicitFlag(t *testing.T) {
-	cfg, err := Load("/nonexistent/config.yaml", Overrides{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.ControlURLSet {
-		t.Fatal("default control_url must not count as explicit")
-	}
-
-	path := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(path, []byte("control_url: http://127.0.0.1:7777\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err = Load(path, Overrides{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cfg.ControlURLSet || cfg.ControlURL != "http://127.0.0.1:7777" {
-		t.Fatalf("file control_url: set=%v url=%q", cfg.ControlURLSet, cfg.ControlURL)
-	}
-
+func TestLegacyControlURLIgnored(t *testing.T) {
+	// Old configs may still carry control_url and the environment may still
+	// set DOCKROLL_URL; both are gone from the CLI (remote access uses --host),
+	// so they must be accepted without affecting anything.
 	t.Setenv("DOCKROLL_URL", "http://127.0.0.1:8888")
-	cfg, err = Load("/nonexistent/config.yaml", Overrides{})
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("listen: 127.0.0.1:9123\ncontrol_url: http://127.0.0.1:7777\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path, Overrides{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.ControlURLSet || cfg.ControlURL != "http://127.0.0.1:8888" {
-		t.Fatalf("env control_url: set=%v url=%q", cfg.ControlURLSet, cfg.ControlURL)
+	if cfg.Listen != "127.0.0.1:9123" {
+		t.Fatalf("listen = %q", cfg.Listen)
 	}
 }
 
@@ -105,12 +62,12 @@ func TestValidateServer(t *testing.T) {
 		listen  string
 		wantErr bool
 	}{
-		{"127.0.0.1:9000", false},
-		{"[::1]:9000", false},
-		{"localhost:9000", false},
-		{"0.0.0.0:9000", true},
-		{":9000", true},
-		{"10.1.2.3:9000", true},
+		{"127.0.0.1:7333", false},
+		{"[::1]:7333", false},
+		{"localhost:7333", false},
+		{"0.0.0.0:7333", true},
+		{":7333", true},
+		{"10.1.2.3:7333", true},
 		{"not-an-addr", true},
 	}
 	for _, tc := range cases {
@@ -122,22 +79,22 @@ func TestValidateServer(t *testing.T) {
 	}
 }
 
-func TestValidateControlURL(t *testing.T) {
+func TestValidateURL(t *testing.T) {
 	cases := []struct {
 		url     string
 		wantErr bool
 	}{
-		{"http://127.0.0.1:9000", false},
-		{"http://localhost:9000", false},
-		{"http://[::1]:9000", false},
-		{"http://10.0.0.5:9000", true},
-		{"https://10.0.0.5:9000", true},
-		{"https://deploy.example.com:9000", true},
-		{"ftp://127.0.0.1:9000", true},
+		{"http://127.0.0.1:7333", false},
+		{"http://localhost:7333", false},
+		{"http://[::1]:7333", false},
+		{"http://10.0.0.5:7333", true},
+		{"https://10.0.0.5:7333", true},
+		{"https://deploy.example.com:7333", true},
+		{"ftp://127.0.0.1:7333", true},
 		{"not a url", true},
 	}
 	for _, tc := range cases {
-		err := ValidateControlURL(tc.url)
+		err := ValidateURL(tc.url)
 		if (err != nil) != tc.wantErr {
 			t.Fatalf("url=%q err=%v wantErr=%v", tc.url, err, tc.wantErr)
 		}

@@ -56,3 +56,40 @@ func TestListActiveDeployments(t *testing.T) {
 		t.Fatalf("active after finish = %+v", active)
 	}
 }
+
+func TestApplyServiceConfigKeepsUpdatedAt(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "dockroll.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.CreateServiceIfMissing("api"); err != nil {
+		t.Fatal(err)
+	}
+	const deployed = "2000-01-01T00:00:00Z"
+	if _, err := st.db.Exec(`UPDATE services SET updated_at=? WHERE name='api'`, deployed); err != nil {
+		t.Fatal(err)
+	}
+	// Applying the same (zero) overrides again changes nothing.
+	if err := st.ApplyServiceConfig("api", ServiceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := st.GetService("api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc.UpdatedAt != deployed || svc.CanarySeconds != 0 {
+		t.Fatalf("after no-op apply: %+v", svc)
+	}
+	// A real change is written, but updated_at still records deployments.
+	if err := st.ApplyServiceConfig("api", ServiceConfig{CanarySeconds: 60, HealthPath: "/ready"}); err != nil {
+		t.Fatal(err)
+	}
+	svc, err = st.GetService("api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc.UpdatedAt != deployed || svc.CanarySeconds != 60 || svc.HealthPath != "/ready" {
+		t.Fatalf("after apply: %+v", svc)
+	}
+}

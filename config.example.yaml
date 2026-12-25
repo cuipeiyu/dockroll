@@ -2,12 +2,7 @@
 # Default config path: /etc/dockroll/config.yaml
 
 # Listen address (loopback only; the TCP API has no authentication)
-listen: 127.0.0.1:9000
-
-# Loopback TCP endpoint for the local CLI when it does not use the control
-# socket. Setting it explicitly forces the CLI onto TCP. Remote management goes
-# over SSH: `dockroll --host user@host`.
-# control_url: http://127.0.0.1:9000
+listen: 127.0.0.1:7333
 
 # SQLite database file; its directory also stores compose/ and slots/
 db_path: /var/lib/dockroll/dockroll.db

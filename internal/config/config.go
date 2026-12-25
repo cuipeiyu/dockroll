@@ -16,8 +16,6 @@ import (
 type Config struct {
 	Listen        string             `yaml:"listen"`
 	ControlSocket string             `yaml:"control_socket"`
-	ControlURL    string             `yaml:"control_url"`
-	ControlURLSet bool               `yaml:"-"` // control_url came from the config file or DOCKROLL_URL
 	DBPath        string             `yaml:"db_path"`
 	DockerHost    string             `yaml:"docker_host"`
 	PortPool      string             `yaml:"port_pool"`
@@ -73,13 +71,18 @@ type Overrides struct {
 
 const DefaultConfigPath = "/etc/dockroll/config.yaml"
 
+// DefaultListen is the loopback address of the local TCP API. It sits outside
+// the ephemeral ranges and the Kubernetes NodePort range, and the port is not
+// assigned by IANA or used by common services.
+const DefaultListen = "127.0.0.1:7333"
+
 // DefaultControlSocket is the unix socket the daemon serves the API on for
 // local CLI and SSH relay sessions.
 const DefaultControlSocket = "/run/dockroll/control.sock"
 
 func defaults() *Config {
 	return &Config{
-		Listen:        "127.0.0.1:9000",
+		Listen:        DefaultListen,
 		ControlSocket: DefaultControlSocket,
 		DBPath:        "/var/lib/dockroll/dockroll.db",
 		DockerHost:    "unix:///var/run/docker.sock",
@@ -119,12 +122,6 @@ func Load(path string, ov Overrides) (*Config, error) {
 			if err := yaml.Unmarshal(data, cfg); err != nil {
 				return nil, fmt.Errorf("parse %s: %w", path, err)
 			}
-			var explicit struct {
-				ControlURL *string `yaml:"control_url"`
-			}
-			if err := yaml.Unmarshal(data, &explicit); err == nil && explicit.ControlURL != nil && strings.TrimSpace(*explicit.ControlURL) != "" {
-				cfg.ControlURLSet = true
-			}
 		case !os.IsNotExist(err):
 			return nil, err
 		}
@@ -133,10 +130,6 @@ func Load(path string, ov Overrides) (*Config, error) {
 	// Environment conventions (flags > env > file > defaults).
 	if v := os.Getenv("DOCKER_HOST"); v != "" && ov.DockerHost == "" {
 		cfg.DockerHost = v
-	}
-	if v := os.Getenv("DOCKROLL_URL"); v != "" {
-		cfg.ControlURL = v
-		cfg.ControlURLSet = true
 	}
 	if ov.Listen != "" {
 		cfg.Listen = ov.Listen
@@ -153,87 +146,82 @@ func Load(path string, ov Overrides) (*Config, error) {
 }
 
 func (c *Config) normalize() {
+	// defaults() is the single source of default values; here we only refill
+	// fields that an explicit empty/zero YAML value or override left blank.
+	def := defaults()
 	if strings.TrimSpace(c.Listen) == "" {
-		c.Listen = "127.0.0.1:9000"
+		c.Listen = def.Listen
 	}
 	if strings.TrimSpace(c.ControlSocket) == "" {
-		c.ControlSocket = DefaultControlSocket
+		c.ControlSocket = def.ControlSocket
 	} else {
 		c.ControlSocket = strings.TrimSpace(c.ControlSocket)
 	}
-	c.ControlURL = strings.TrimSpace(c.ControlURL)
-	if c.ControlURL == "" {
-		// Default to the daemon's loopback address so a custom listen port
-		// keeps working for local CLI use without also editing control_url.
-		c.ControlURL = "http://" + LoopbackAddr(c.Listen)
-	} else if !strings.Contains(c.ControlURL, "://") {
-		c.ControlURL = "http://" + c.ControlURL
-	}
 	if strings.TrimSpace(c.DBPath) == "" {
-		c.DBPath = "/var/lib/dockroll/dockroll.db"
+		c.DBPath = def.DBPath
 	}
 	if strings.TrimSpace(c.DockerHost) == "" {
-		c.DockerHost = "unix:///var/run/docker.sock"
+		c.DockerHost = def.DockerHost
 	}
 	if strings.TrimSpace(c.PortPool) == "" {
-		c.PortPool = "30000-50000"
+		c.PortPool = def.PortPool
 	}
 	if c.Defaults.HealthPath == "" {
-		c.Defaults.HealthPath = "/healthz"
+		c.Defaults.HealthPath = def.Defaults.HealthPath
 	}
 	if c.Defaults.CanarySeconds < 0 {
 		c.Defaults.CanarySeconds = 0
 	}
 	if c.Defaults.WeightNew <= 0 {
-		c.Defaults.WeightNew = 9
+		c.Defaults.WeightNew = def.Defaults.WeightNew
 	}
 	if c.Defaults.WeightOld <= 0 {
-		c.Defaults.WeightOld = 1
+		c.Defaults.WeightOld = def.Defaults.WeightOld
 	}
 	if c.Defaults.StopTimeout <= 0 {
-		c.Defaults.StopTimeout = 15
+		c.Defaults.StopTimeout = def.Defaults.StopTimeout
 	}
 	if c.Defaults.HealthTimeout <= 0 {
-		c.Defaults.HealthTimeout = 60
+		c.Defaults.HealthTimeout = def.Defaults.HealthTimeout
 	}
 	if c.Defaults.MaxFails <= 0 {
-		c.Defaults.MaxFails = 2
+		c.Defaults.MaxFails = def.Defaults.MaxFails
 	}
 	if c.Defaults.FailTimeout <= 0 {
-		c.Defaults.FailTimeout = 10
+		c.Defaults.FailTimeout = def.Defaults.FailTimeout
 	}
 	if c.Defaults.Keepalive < 0 {
 		c.Defaults.Keepalive = 0
 	}
 	c.Nginx.Mode = strings.ToLower(strings.TrimSpace(c.Nginx.Mode))
 	if c.Nginx.Mode == "" {
-		c.Nginx.Mode = "auto"
+		c.Nginx.Mode = def.Nginx.Mode
 	}
 	if strings.TrimSpace(c.Nginx.UpstreamDir) == "" {
-		c.Nginx.UpstreamDir = "/etc/nginx/upstreams"
+		c.Nginx.UpstreamDir = def.Nginx.UpstreamDir
 	}
 	if strings.TrimSpace(c.Nginx.Image) == "" {
-		c.Nginx.Image = "nginx:stable-alpine"
+		c.Nginx.Image = def.Nginx.Image
 	}
 	if strings.TrimSpace(c.Nginx.SitesDir) == "" {
-		c.Nginx.SitesDir = "/var/lib/dockroll/sites"
+		c.Nginx.SitesDir = def.Nginx.SitesDir
 	}
 	if strings.TrimSpace(c.Nginx.SecretsDir) == "" {
-		c.Nginx.SecretsDir = "/var/lib/dockroll/secrets"
+		c.Nginx.SecretsDir = def.Nginx.SecretsDir
 	}
 	if strings.TrimSpace(c.Nginx.BootstrapDir) == "" {
-		c.Nginx.BootstrapDir = "/var/lib/dockroll/nginx/bootstrap"
+		c.Nginx.BootstrapDir = def.Nginx.BootstrapDir
 	}
 	if c.Nginx.HTTPPort <= 0 {
-		c.Nginx.HTTPPort = 80
+		c.Nginx.HTTPPort = def.Nginx.HTTPPort
 	}
 	if c.Nginx.HTTPSPort <= 0 {
-		c.Nginx.HTTPSPort = 443
+		c.Nginx.HTTPSPort = def.Nginx.HTTPSPort
 	}
 }
 
 // ParsePortPool parses a port pool spec: ranges and comma separated lists,
-// e.g. "30000-50000", "81-89", "8080,8081,9000-9002".
+// e.g. "30000-50000", "81-89", "8080,8081,8443-8445".
 func ParsePortPool(spec string) ([]int, error) {
 	var ports []int
 	seen := map[int]bool{}
@@ -323,10 +311,10 @@ func (c *Config) ValidateServer() error {
 	return nil
 }
 
-// ValidateControlURL checks an explicit TCP control endpoint. Direct TCP is
-// loopback-only: the API is unauthenticated, so remote targets must go through
-// SSH (dockroll --host user@host).
-func ValidateControlURL(base string) error {
+// ValidateURL checks an explicit --url endpoint. Direct TCP is loopback-only:
+// the API is unauthenticated, so remote targets must go through SSH
+// (dockroll --host user@host).
+func ValidateURL(base string) error {
 	u, err := url.Parse(base)
 	if err != nil || u.Host == "" {
 		return fmt.Errorf("invalid control URL %q: need http://host:port", base)

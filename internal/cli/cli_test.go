@@ -48,21 +48,6 @@ func runCLI(t *testing.T, stdin string, args ...string) (code int, stdout, stder
 	return code, out.String(), errb.String()
 }
 
-func TestDialAddr(t *testing.T) {
-	cases := map[string]string{
-		"127.0.0.1:9000": "127.0.0.1:9000",
-		"0.0.0.0:9000":   "127.0.0.1:9000",
-		":9000":          "127.0.0.1:9000",
-		"[::]:9000":      "127.0.0.1:9000",
-		"localhost:9001": "localhost:9001",
-	}
-	for in, want := range cases {
-		if got := dialAddr(in); got != want {
-			t.Fatalf("dialAddr(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestNewAPIClientFromConfig(t *testing.T) {
 	cfg := filepath.Join(t.TempDir(), "config.yaml")
 	body := "listen: 127.0.0.1:9123\ncontrol_socket: /nonexistent/control.sock\n"
@@ -112,19 +97,6 @@ func TestNewAPIClientUsesControlSocketByDefault(t *testing.T) {
 		t.Fatalf("socket client: base=%q", c.base)
 	}
 
-	// An explicit control_url keeps using TCP, not the socket.
-	body += "control_url: http://127.0.0.1:7777\n"
-	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	c, err = newAPIClient(cfg, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.base != "http://127.0.0.1:7777" {
-		t.Fatalf("explicit control_url: base=%q", c.base)
-	}
-
 	// An explicit --url also keeps using TCP.
 	c, err = newAPIClient(cfg, "http://127.0.0.1:8888", "")
 	if err != nil {
@@ -135,7 +107,7 @@ func TestNewAPIClientUsesControlSocketByDefault(t *testing.T) {
 	}
 
 	// A non-loopback target is refused: remote daemons are reached via --host SSH.
-	if _, err := newAPIClient(cfg, "http://10.0.0.5:9000", ""); err == nil || !strings.Contains(err.Error(), "SSH") {
+	if _, err := newAPIClient(cfg, "http://10.0.0.5:7333", ""); err == nil || !strings.Contains(err.Error(), "SSH") {
 		t.Fatalf("remote --url should be refused: %v", err)
 	}
 }
@@ -368,6 +340,13 @@ func TestLogsTailAndFull(t *testing.T) {
 	}
 }
 
+func TestLogsRejectsHostFlag(t *testing.T) {
+	code, _, errb := runCLI(t, "", "logs", "api", "--host", "dockroll@example.com", "--config", "/nonexistent/config.yaml")
+	if code != 1 || !strings.Contains(errb, "without --host") {
+		t.Fatalf("logs --host: code=%d stderr=%q", code, errb)
+	}
+}
+
 func TestUnknownCommandAndHelp(t *testing.T) {
 	code, _, errb := runCLI(t, "", "bogus")
 	if code != 2 || !strings.Contains(errb, "unknown command") {
@@ -431,10 +410,10 @@ func TestUpgradeRestartFlow(t *testing.T) {
 		return true, true
 	}
 	upgradeRestart = func() error { restarted = true; return nil }
-	upgradeWait = func(ctx context.Context, base, want string, timeout time.Duration) error {
+	upgradeWait = func(ctx context.Context, c *apiClient, want string, timeout time.Duration) error {
 		waited = true
-		if base != "http://127.0.0.1:9000" || want != "v9.9.9" {
-			t.Errorf("wait base=%q want=%q", base, want)
+		if c.base != "http://127.0.0.1:7333" || want != "v9.9.9" {
+			t.Errorf("wait base=%q want=%q", c.base, want)
 		}
 		return nil
 	}
@@ -528,7 +507,7 @@ func TestUpgradeErrors(t *testing.T) {
 	}
 
 	upgradeRestart = func() error { return nil }
-	upgradeWait = func(ctx context.Context, base, want string, timeout time.Duration) error {
+	upgradeWait = func(ctx context.Context, c *apiClient, want string, timeout time.Duration) error {
 		return errors.New("health check did not report version v2")
 	}
 	code, _, errb = runCLI(t, "", "upgrade", "--config", "/nonexistent/config.yaml")
@@ -566,11 +545,42 @@ func TestWaitServiceVersion(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if err := waitServiceVersion(context.Background(), srv.URL, "v2", 3*time.Second); err != nil {
+	c := &apiClient{base: srv.URL, hc: &http.Client{}}
+	if err := waitServiceVersion(context.Background(), c, "v2", 3*time.Second); err != nil {
 		t.Fatalf("expected version match, got %v", err)
 	}
-	if err := waitServiceVersion(context.Background(), srv.URL, "v3", 50*time.Millisecond); err == nil || !strings.Contains(err.Error(), "v3") {
+	if err := waitServiceVersion(context.Background(), c, "v3", 50*time.Millisecond); err == nil || !strings.Contains(err.Error(), "v3") {
 		t.Fatalf("expected timeout mentioning target version, got %v", err)
+	}
+}
+
+func TestWaitServiceVersionOverControlSocket(t *testing.T) {
+	// The default on-host CLI client talks over the Unix control socket and
+	// uses a placeholder base URL; the health check after an upgrade restart
+	// must reuse that transport instead of resolving the placeholder host.
+	dir, err := os.MkdirTemp("/tmp", "drwait-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "c.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok","version":"v9"}`))
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	c := &apiClient{base: "http://dockroll.internal", hc: newUnixHTTPClient(sock)}
+	if err := waitServiceVersion(context.Background(), c, "v9", 2*time.Second); err != nil {
+		t.Fatalf("socket health check failed: %v", err)
 	}
 }
 
@@ -638,7 +648,7 @@ func TestUpgradeActiveQueryFailureDoesNotRestart(t *testing.T) {
 	}
 }
 
-func TestNewAPIClientControlURLAndRemoteGuards(t *testing.T) {
+func TestNewAPIClientURLGuards(t *testing.T) {
 	dir := t.TempDir()
 	cfgWith := func(body string) string {
 		p := filepath.Join(dir, "c.yaml")
@@ -647,28 +657,27 @@ func TestNewAPIClientControlURLAndRemoteGuards(t *testing.T) {
 		}
 		return p
 	}
+	cfg := cfgWith("listen: 127.0.0.1:9123\n")
 
-	// control_url in config wins over listen.
-	cfg := cfgWith("listen: 127.0.0.1:9123\ncontrol_url: http://127.0.0.1:9555\n")
-	c, err := newAPIClient(cfg, "", "")
+	// --url overrides listen and defaults to http:// when the scheme is omitted.
+	c, err := newAPIClient(cfg, "127.0.0.1:9555/", "")
 	if err != nil || c.base != "http://127.0.0.1:9555" {
-		t.Fatalf("control_url: base=%q err=%v", c.base, err)
+		t.Fatalf("--url: base=%q err=%v", c.base, err)
 	}
 
 	// Direct TCP is loopback-only: remote targets must use --host over SSH.
-	for _, body := range []string{
-		"control_url: https://deploy.example.com:9000\n",
-		"control_url: http://10.0.0.5:9000\n",
-	} {
-		if _, err := newAPIClient(cfgWith(body), "", ""); err == nil || !strings.Contains(err.Error(), "SSH") {
-			t.Fatalf("remote control_url %q should be refused: %v", body, err)
-		}
-	}
-	if _, err := newAPIClient(cfgWith(""), "http://10.0.0.5:9000", ""); err == nil || !strings.Contains(err.Error(), "SSH") {
+	if _, err := newAPIClient(cfg, "http://10.0.0.5:7333", ""); err == nil || !strings.Contains(err.Error(), "SSH") {
 		t.Fatalf("remote --url should be refused: %v", err)
 	}
-	if _, err := newAPIClient(cfgWith(""), "ftp://127.0.0.1:9000", ""); err == nil {
+	if _, err := newAPIClient(cfg, "ftp://127.0.0.1:7333", ""); err == nil {
 		t.Fatal("unsupported scheme should be refused")
+	}
+
+	// A legacy control_url key in the config is ignored: the CLI derives the
+	// loopback TCP endpoint from listen.
+	c, err = newAPIClient(cfgWith("listen: 127.0.0.1:9123\ncontrol_url: http://127.0.0.1:9555\n"), "", "")
+	if err != nil || c.base != "http://127.0.0.1:9123" {
+		t.Fatalf("legacy control_url: base=%q err=%v", c.base, err)
 	}
 }
 
@@ -819,7 +828,7 @@ func TestNginxPushRollbackStatusSecret(t *testing.T) {
 	}
 
 	code, out, errb := runCLI(t, "", "nginx", "push", "api", siteDir,
-		"--check", "http://127.0.0.1:9000/healthz",
+		"--check", "http://127.0.0.1:7333/healthz",
 		"--url", srv.URL, "--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" {
 		t.Fatalf("push: code=%d out=%q err=%q", code, out, errb)
@@ -827,7 +836,7 @@ func TestNginxPushRollbackStatusSecret(t *testing.T) {
 	if !strings.Contains(out, "release abc123def456") || !strings.Contains(out, "reloaded=yes") {
 		t.Fatalf("push out=%q", out)
 	}
-	if !strings.Contains(lastQuery, "check=http%3A%2F%2F127.0.0.1%3A9000%2Fhealthz") {
+	if !strings.Contains(lastQuery, "check=http%3A%2F%2F127.0.0.1%3A7333%2Fhealthz") {
 		t.Fatalf("check query = %q", lastQuery)
 	}
 	// The archive is gzip'ed tar containing conf/api.conf and static/index.html.

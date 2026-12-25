@@ -353,9 +353,8 @@ fi
 if [ ! -f "$CONFIG_FILE" ]; then
 	cat >"$CONFIG_FILE" <<'YAML'
 # dockroll config. Every key is optional; the values below are the defaults.
-# listen: 127.0.0.1:9000
+# listen: 127.0.0.1:7333
 # control_socket: /run/dockroll/control.sock   # local CLI + SSH relay; "off" disables
-# control_url: http://127.0.0.1:9000   # force loopback TCP for local CLI (default: control socket; remote: --host SSH)
 # db_path: /var/lib/dockroll/dockroll.db
 # docker_host: unix:///var/run/docker.sock
 # port_pool: "30000-50000"  # host-port scheme; random free port picked per deploy

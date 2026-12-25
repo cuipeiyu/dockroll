@@ -1097,11 +1097,9 @@ func (d *Deployer) Reconcile(ctx context.Context) {
 				orphanSlots[slot] = c.Labels[LabelProjectDir]
 			}
 		}
-		cleaned := false
 		for slot, pdir := range orphanSlots {
 			d.log.Info("removing orphan slot", "service", s.Name, "slot", slot)
 			d.teardownSlot(ctx, s.Name, slot, pdir, 5)
-			cleaned = true
 		}
 		for _, id := range legacy {
 			d.log.Info("removing unmanaged container", "service", s.Name, "container", id)
@@ -1109,12 +1107,19 @@ func (d *Deployer) Reconcile(ctx context.Context) {
 			_ = d.dk.ContainerStop(cctx, id, 5)
 			_ = d.dk.ContainerRemove(cctx, id, true)
 			cancel()
-			cleaned = true
 		}
-		if cur != nil && cleaned && cur.endpoint != "" && cur.slot != "singleton" {
+		if cur != nil && cur.endpoint != "" && cur.slot != "singleton" {
+			// Always reconcile the upstream against the current address scheme:
+			// changing nginx.mode/network changes the endpoint computed above,
+			// and WriteUpstream is a no-op when the file already matches.
 			_ = d.ng.WithLock(func() error {
 				content := d.ng.RenderUpstream(s.Name, []nginx.Server{d.mkServer(cur.endpoint, d.effWeightNew(s, nil))}, d.cfg.Defaults.Keepalive)
-				if _, _, changed, werr := d.ng.WriteUpstream(s.Name, content); werr == nil && changed {
+				_, _, changed, werr := d.ng.WriteUpstream(s.Name, content)
+				if werr != nil {
+					d.log.Warn("reconcile: write upstream failed", "service", s.Name, "err", werr)
+					return nil
+				}
+				if changed {
 					if rerr := d.ng.Reload(ctx); rerr != nil {
 						d.log.Warn("reconcile: nginx reload failed", "service", s.Name, "err", rerr)
 					}

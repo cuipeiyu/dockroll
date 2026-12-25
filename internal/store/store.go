@@ -3,7 +3,6 @@ package store
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -22,11 +21,8 @@ type Store struct {
 const schema = `
 CREATE TABLE IF NOT EXISTS services (
   name TEXT PRIMARY KEY,
-  image TEXT NOT NULL DEFAULT '',
   container_port INTEGER NOT NULL DEFAULT 0,
   health_path TEXT NOT NULL DEFAULT '',
-  env TEXT NOT NULL DEFAULT '[]',
-  volumes TEXT NOT NULL DEFAULT '[]',
   canary_seconds INTEGER NOT NULL DEFAULT 0,
   weight_new INTEGER NOT NULL DEFAULT 0,
   weight_old INTEGER NOT NULL DEFAULT 0,
@@ -109,11 +105,8 @@ func (s *Store) Close() error { return s.db.Close() }
 
 type Service struct {
 	Name             string
-	Image            string
 	ContainerPort    int
 	HealthPath       string
-	Env              []string
-	Volumes          []string
 	CanarySeconds    int
 	WeightNew        int
 	WeightOld        int
@@ -129,8 +122,6 @@ type Service struct {
 type ServiceConfig struct {
 	ContainerPort int
 	HealthPath    string
-	Env           []string
-	Volumes       []string
 	CanarySeconds int
 	WeightNew     int
 	WeightOld     int
@@ -148,53 +139,38 @@ type Deployment struct {
 	FinishedAt string `json:"finished_at,omitempty"`
 }
 
-func encodeList(l []string) string {
-	if l == nil {
-		l = []string{}
-	}
-	b, _ := json.Marshal(l)
-	return string(b)
-}
-
-func decodeList(s string) []string {
-	var out []string
-	_ = json.Unmarshal([]byte(s), &out)
-	if out == nil {
-		out = []string{}
-	}
-	return out
-}
-
 func (s *Store) CreateServiceIfMissing(name string) error {
 	_, err := s.db.Exec(`INSERT OR IGNORE INTO services(name, updated_at) VALUES(?, ?)`, name, now())
 	return err
 }
 
-// ApplyServiceConfig stores per-service overrides from config.yaml.
+// ApplyServiceConfig stores per-service overrides from config.yaml. It leaves
+// updated_at alone (that column records deployment activity, not config
+// reloads) and skips the write when every override already matches.
 func (s *Store) ApplyServiceConfig(name string, c ServiceConfig) error {
 	if err := s.CreateServiceIfMissing(name); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`UPDATE services SET container_port=?, health_path=?, env=?, volumes=?,
-		canary_seconds=?, weight_new=?, weight_old=?, stop_timeout=?, updated_at=? WHERE name=?`,
-		c.ContainerPort, c.HealthPath, encodeList(c.Env), encodeList(c.Volumes),
-		c.CanarySeconds, c.WeightNew, c.WeightOld, c.StopTimeout, now(), name)
+	_, err := s.db.Exec(`UPDATE services SET container_port=?, health_path=?, canary_seconds=?,
+		weight_new=?, weight_old=?, stop_timeout=?
+		WHERE name=? AND (container_port<>? OR health_path<>? OR canary_seconds<>?
+			OR weight_new<>? OR weight_old<>? OR stop_timeout<>?)`,
+		c.ContainerPort, c.HealthPath, c.CanarySeconds, c.WeightNew, c.WeightOld, c.StopTimeout,
+		name,
+		c.ContainerPort, c.HealthPath, c.CanarySeconds, c.WeightNew, c.WeightOld, c.StopTimeout)
 	return err
 }
 
-const serviceCols = `name, image, container_port, health_path, env, volumes, canary_seconds,
+const serviceCols = `name, container_port, health_path, canary_seconds,
 	weight_new, weight_old, stop_timeout, current_container, current_image, current_port, updated_at, workdir`
 
 func scanService(sc interface{ Scan(...any) error }) (*Service, error) {
 	var s Service
-	var env, vols string
-	err := sc.Scan(&s.Name, &s.Image, &s.ContainerPort, &s.HealthPath, &env, &vols, &s.CanarySeconds,
+	err := sc.Scan(&s.Name, &s.ContainerPort, &s.HealthPath, &s.CanarySeconds,
 		&s.WeightNew, &s.WeightOld, &s.StopTimeout, &s.CurrentContainer, &s.CurrentImage, &s.CurrentPort, &s.UpdatedAt, &s.Workdir)
 	if err != nil {
 		return nil, err
 	}
-	s.Env = decodeList(env)
-	s.Volumes = decodeList(vols)
 	return &s, nil
 }
 

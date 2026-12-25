@@ -53,7 +53,16 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 
 func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
-	raw, _ := io.ReadAll(r.Body)
+	raw, rerr := io.ReadAll(r.Body)
+	if rerr != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(rerr, &mbe) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
+		writeErr(w, http.StatusBadRequest, "read body: "+rerr.Error())
+		return
+	}
 
 	var body struct {
 		Name    string `json:"name"`

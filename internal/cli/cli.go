@@ -137,7 +137,7 @@ func newAPIClient(cfgPath, rawURL, host string) (*apiClient, error) {
 	}
 	// Local default: use the control socket when no TCP endpoint was requested.
 	// The socket is gated by its file permissions (0660 root:dockroll).
-	if strings.TrimSpace(rawURL) == "" && !cfg.ControlURLSet {
+	if strings.TrimSpace(rawURL) == "" {
 		if sp := strings.TrimSpace(cfg.ControlSocket); sp != "" &&
 			!strings.EqualFold(sp, "off") && !strings.EqualFold(sp, "none") {
 			if fi, serr := os.Stat(sp); serr == nil && fi.Mode()&os.ModeSocket != 0 {
@@ -147,22 +147,16 @@ func newAPIClient(cfgPath, rawURL, host string) (*apiClient, error) {
 	}
 	base := strings.TrimSpace(rawURL)
 	if base == "" {
-		base = strings.TrimSpace(cfg.ControlURL)
-	}
-	if base == "" {
 		base = "http://" + config.LoopbackAddr(cfg.Listen)
 	} else if !strings.Contains(base, "://") {
 		base = "http://" + base
 	}
 	base = strings.TrimRight(base, "/")
-	if err := config.ValidateControlURL(base); err != nil {
+	if err := config.ValidateURL(base); err != nil {
 		return nil, err
 	}
 	return &apiClient{base: base, hc: &http.Client{Timeout: 30 * time.Second}}, nil
 }
-
-// dialAddr turns a listen address into one the CLI can dial on this host.
-func dialAddr(listen string) string { return config.LoopbackAddr(listen) }
 
 // newUnixHTTPClient returns an HTTP client that dials the daemon control
 // socket. The base URL is a dummy; only the path of each request matters.
@@ -578,7 +572,7 @@ func cmdServices(args []string, stdout, stderr io.Writer) int {
 			yesNo(s.Running),
 			portOrDash(s.CurrentPort),
 			s.CanarySeconds,
-			dash(s.UpdatedAt),
+			localTime(s.UpdatedAt),
 		)
 	}
 	if err := tw.Flush(); err != nil {
@@ -592,6 +586,20 @@ func dash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// localTime renders a stored RFC3339 UTC timestamp in the viewer's local time
+// zone, matching the timezone used in deployment logs. Unparseable values are
+// returned as-is.
+func localTime(s string) string {
+	if s == "" {
+		return "-"
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return s
+	}
+	return t.Local().Format("2006-01-02 15:04:05")
 }
 
 func yesNo(b bool) string {
@@ -671,7 +679,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		{"weight_new", fmt.Sprintf("%d", found.WeightNew)},
 		{"weight_old", fmt.Sprintf("%d", found.WeightOld)},
 		{"stop_timeout", fmt.Sprintf("%d", found.StopTimeout)},
-		{"updated_at", found.UpdatedAt},
+		{"updated_at", localTime(found.UpdatedAt)},
 	}
 	for _, r := range rows {
 		fmt.Fprintf(tw, "%s:\t%s\n", r[0], r[1])
@@ -723,9 +731,9 @@ func cmdJob(args []string, stdout, stderr io.Writer) int {
 	if j.Error != "" {
 		fmt.Fprintf(tw, "error:\t%s\n", j.Error)
 	}
-	fmt.Fprintf(tw, "created_at:\t%s\n", j.CreatedAt)
+	fmt.Fprintf(tw, "created_at:\t%s\n", localTime(j.CreatedAt))
 	if j.FinishedAt != "" {
-		fmt.Fprintf(tw, "finished_at:\t%s\n", j.FinishedAt)
+		fmt.Fprintf(tw, "finished_at:\t%s\n", localTime(j.FinishedAt))
 	}
 	if err := tw.Flush(); err != nil {
 		return fail(stderr, "write output: %v", err)
@@ -752,6 +760,9 @@ func cmdLogs(args []string, stdout, stderr io.Writer) int {
 	}
 	if len(pos) != 1 {
 		return fail(stderr, "usage: dockroll logs <name> [--full] [-n lines] [-f]")
+	}
+	if strings.TrimSpace(*host) != "" {
+		return fail(stderr, "logs reads slot files on the daemon host; run it there without --host")
 	}
 	client, err := newAPIClient(*cfgPath, *rawURL, *host)
 	if err != nil {
@@ -944,7 +955,7 @@ func cmdUpgrade(args []string, version string, stdout, stderr io.Writer) int {
 	if err := upgradeRestart(); err != nil {
 		return fail(stderr, "binary upgraded to %s, but restarting dockroll failed: %v (check: journalctl -u dockroll)", res.NewVersion, err)
 	}
-	if err := upgradeWait(context.Background(), client.base, res.NewVersion, 15*time.Second); err != nil {
+	if err := upgradeWait(context.Background(), client, res.NewVersion, 15*time.Second); err != nil {
 		return fail(stderr, "service restarted, but %v (check: journalctl -u dockroll)", err)
 	}
 	fmt.Fprintf(stdout, "service restarted; running %s\n", res.NewVersion)
@@ -1006,10 +1017,13 @@ func promptTTY(question string) (yes, ok bool) {
 }
 
 // waitServiceVersion polls /healthz until the daemon reports the new version.
-func waitServiceVersion(ctx context.Context, base, want string, timeout time.Duration) error {
-	base = strings.TrimRight(base, "/")
+func waitServiceVersion(ctx context.Context, client *apiClient, want string, timeout time.Duration) error {
+	base := strings.TrimRight(client.base, "/")
 	deadline := time.Now().Add(timeout)
-	hc := &http.Client{Timeout: time.Second}
+	// Reuse the client's transport so this also works over the control socket
+	// (the Unix dialer ignores the placeholder host in base).
+	hc := *client.hc
+	hc.Timeout = time.Second
 	last := "no response"
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/healthz", nil)
@@ -1373,7 +1387,7 @@ func cmdNginxStatus(args []string, stdout, stderr io.Writer) int {
 		if len(st.Releases) > 0 {
 			updated = st.Releases[0].CreatedAt
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\n", st.Site, dash(st.Current), dash(st.Previous), len(st.Releases), dash(updated))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\n", st.Site, dash(st.Current), dash(st.Previous), len(st.Releases), localTime(updated))
 	}
 	if err := tw.Flush(); err != nil {
 		return fail(stderr, "write output: %v", err)

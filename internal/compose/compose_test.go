@@ -15,7 +15,7 @@ services:
     ports:
       - "8080:80"
     expose:
-      - "9000"
+      - "7333"
 `)
 	p, err := Parse(src)
 	if err != nil {
@@ -78,7 +78,7 @@ services:
     ports: ["8080:80"]
   side:
     image: busybox
-    ports: ["9000:9000"]
+    ports: ["7333:7333"]
 `)
 	if _, err := Parse(multi); err == nil || !strings.Contains(err.Error(), "publishes host ports") {
 		t.Fatalf("expected non-primary ports error, got %v", err)
@@ -148,7 +148,7 @@ services:
       - "8080:80"
       - "81:81"
     expose:
-      - "9000"
+      - "7333"
     labels:
       team: core
     volumes:
@@ -189,7 +189,7 @@ services:
 		t.Fatalf("ports = %v", web.Ports)
 	}
 	exp := strings.Join(web.Expose, ",")
-	if !strings.Contains(exp, "80") || !strings.Contains(exp, "81") || !strings.Contains(exp, "9000") {
+	if !strings.Contains(exp, "80") || !strings.Contains(exp, "81") || !strings.Contains(exp, "7333") {
 		t.Fatalf("expose = %v", web.Expose)
 	}
 	for k, want := range map[string]string{
