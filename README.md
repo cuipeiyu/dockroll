@@ -138,7 +138,7 @@ upstream dockroll_api {
 
 ## CLI
 
-`dockroll` is the CLI; `dockroll-agent` is the daemon (`serve`, plus `relay` for SSH forced-command sessions). The daemon serves the same HTTP API on `127.0.0.1:9000` and on the unix control socket `/run/dockroll/control.sock` (`control_socket`). The on-host CLI connects to that socket by default (`--url`, `DOCKROLL_URL`, or an explicit `control_url` switch it to loopback TCP). Remote use goes through SSH with `--host user@host`. The TCP API has no authentication of its own and only listens on loopback; the control socket is gated by its 0660 `root:dockroll` permissions, and SSH is its own authentication. Flags may appear before or after the service name.
+`dockroll` is the CLI; `dockroll-agent` is the daemon (`serve`, plus `relay` for SSH forced-command sessions). The daemon serves the same HTTP API on `127.0.0.1:9000` and on the unix control socket `/run/dockroll/control.sock` (`control_socket`). The on-host CLI connects to that socket by default (`--url`, `DOCKROLL_URL`, or an explicit `control_url` switch it to loopback TCP). Remote use goes through SSH with `--host user@host`. The TCP API has no authentication of its own and only listens on loopback; the control socket is gated by its 0660 `root:dockroll` permissions, and SSH is its own authentication. Subcommand flags may appear before or after positional arguments.
 
 Remote CI, external management CLIs and operations workstations all use the same SSH path: `--host user@host` starts `ssh -T user@host dockroll-agent relay`, which pipes the same HTTP API into the control socket; no shell is involved and the daemon stays loopback-only. The same commands, flags and output work everywhere (one forced-command line in `~dockroll/.ssh/authorized_keys` per client key):
 
@@ -147,7 +147,7 @@ Remote CI, external management CLIs and operations workstations all use the same
 # command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@host
 
 dockroll deploy api --image ghcr.io/me/api:$SHA --host dockroll@prod --wait
-dockroll --host ops@prod services   # external management CLI over SSH
+dockroll services --host ops@prod   # external management CLI over SSH
 ```
 
 #### CI setup

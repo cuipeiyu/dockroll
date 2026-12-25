@@ -138,7 +138,7 @@ upstream dockroll_api {
 
 ## CLI
 
-`dockroll` 是 CLI，`dockroll-agent` 是守护进程（`serve`，以及给 SSH forced-command 会话用的 `relay`）。守护进程在 `127.0.0.1:9000` 和 Unix 控制 socket `/run/dockroll/control.sock`（`control_socket`）上提供同一套 HTTP API。本机 CLI 默认走控制 socket（`--url`、`DOCKROLL_URL` 或显式 `control_url` 才改走回环 TCP）；远程使用走 SSH `--host user@host`。TCP API 自身没有鉴权且只监听回环；控制 socket 由 0660 `root:dockroll` 文件权限把关，SSH 本身就是认证。参数可以写在服务名前后任意位置。
+`dockroll` 是 CLI，`dockroll-agent` 是守护进程（`serve`，以及给 SSH forced-command 会话用的 `relay`）。守护进程在 `127.0.0.1:9000` 和 Unix 控制 socket `/run/dockroll/control.sock`（`control_socket`）上提供同一套 HTTP API。本机 CLI 默认走控制 socket（`--url`、`DOCKROLL_URL` 或显式 `control_url` 才改走回环 TCP）；远程使用走 SSH `--host user@host`。TCP API 自身没有鉴权且只监听回环；控制 socket 由 0660 `root:dockroll` 文件权限把关，SSH 本身就是认证。子命令参数可以写在位置参数前后任意位置。
 
 远程 CI、外部管理 CLI 与运维机都走同一条 SSH 路子：`--host user@host` 执行 `ssh -T user@host dockroll-agent relay`，把同一套 HTTP API 经中继管道送进控制 socket，不经过 shell，守护进程保持只监听回环。同一套命令、参数和输出处处一致（每个客户端 key 在 `~dockroll/.ssh/authorized_keys` 占一行 forced-command）：
 
@@ -147,7 +147,7 @@ upstream dockroll_api {
 # command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@host
 
 dockroll deploy api --image ghcr.io/me/api:$SHA --host dockroll@prod --wait
-dockroll --host ops@prod services   # 外部管理 CLI 走 SSH
+dockroll services --host ops@prod   # 外部管理 CLI 走 SSH
 ```
 
 #### CI 接入
