@@ -319,6 +319,7 @@ func printJSON(w io.Writer, raw []byte) error {
 
 type serviceInfo struct {
 	Name             string `json:"name"`
+	Strategy         string `json:"strategy"`
 	CurrentImage     string `json:"current_image"`
 	CurrentContainer string `json:"current_container"`
 	CurrentPort      int    `json:"current_port"`
@@ -563,10 +564,11 @@ func cmdServices(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tIMAGE\tENDPOINT\tRUNNING\tPORT\tCANARY\tUPDATED")
+	fmt.Fprintln(tw, "NAME\tSTRATEGY\tIMAGE\tENDPOINT\tRUNNING\tPORT\tCANARY\tUPDATED")
 	for _, s := range list {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%ds\t%s\n",
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%ds\t%s\n",
 			s.Name,
+			dash(s.Strategy),
 			dash(s.CurrentImage),
 			dash(s.Endpoint),
 			yesNo(s.Running),
@@ -665,6 +667,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 	rows := [][2]string{
 		{"name", found.Name},
+		{"strategy", dash(found.Strategy)},
 		{"current_image", found.CurrentImage},
 		{"current_container", found.CurrentContainer},
 		{"current_port", portOrDash(found.CurrentPort)},

@@ -23,14 +23,11 @@ CI 与运维机只通过 SSH relay 调用 CLI，本机 CLI 走控制 socket。`d
 
 ## 工作流程
 
-一次部署请求的流程：
+一次部署请求按 `x-dockroll.strategy` 选择策略执行（默认 `singleton`）：
 
-1. 校验 compose（按服务落盘），拉取主服务镜像；镜像 ID 与 compose 哈希都未变则跳过
-2. 分配 slot（从 `port_pool` 随机取空闲端口，或取短随机 id），渲染 slot compose（端口/标签/命名规则见「compose 约定」）
-3. `docker compose -p dockroll_<name>_<slot> up -d`，然后轮询主容器健康端点直到 2xx
-4. 把新 slot 加入 nginx upstream（新 `weight=9` 对旧 `weight=1`），`nginx -t` 后重载
-5. 观察期（`canary_seconds`）：复查新主容器；不健康则销毁新 slot 并恢复旧 upstream
-6. 切到仅新 slot，重载，`docker compose down` 旧 slot 并清理旧镜像
+- **所有策略共用**：校验 compose（按服务落盘），拉取主服务镜像；镜像 ID 与 compose 哈希都未变则跳过；然后渲染 compose。
+- **`singleton`（默认）**：固定单一 slot/项目（`dockroll_<name>_singleton`）；`docker compose up -d --remove-orphans` 原地替换容器；轮询新主容器健康端点直到 2xx；写入单 server 的 nginx upstream，更新服务记录并清理旧镜像。旧容器先停、新容器后起，健康检查通过前有短暂空窗；失败时恢复上一份渲染的 compose，并把 upstream 刷新到实际容器。
+- **`bluegreen`**（`x-dockroll.strategy: bluegreen`）：分配新 slot（`port_pool` 空闲端口或短随机 id），启动并等待健康检查，把新 slot 加入 upstream（`weight_new` 对 `weight_old`），观察期内（`canary_seconds`）复查，不健康则销毁新 slot 并恢复旧 upstream；随后只保留新 slot、重载，销毁旧 slot 并清理旧镜像。
 
 > 长连接（WebSocket、SSE）：重载不断开已有连接，权重只影响新连接。旧连接在停止时由应用自行优雅关闭（如发 WebSocket close 帧）让客户端重连到新 slot；`stop_timeout` 是硬上限。
 
@@ -114,12 +111,12 @@ secret（TLS 私钥、htpasswd 等）走 `dockroll nginx secret put <name>` 从 
 
 ### 托管 nginx
 
-`nginx.mode: managed` 时 dockroll 用 compose 自建并管理入口 nginx（singleton 容器 `dockroll-nginx`，项目 `dockroll-nginx`，网络 `dockroll`，端口 80/443）：
+`nginx.mode: managed` 时 dockroll 用独立 compose 项目管理入口 nginx（项目 `dockroll-nginx`，网络 `dockroll`，端口 80/443），与部署策略无关：
 
-- 启动时创建宿主目录、写入稳定的 `00-dockroll.conf` include（`upstreams/*.conf` + `sites/*/current/conf/*.conf`）并拉起容器
+- 启动时创建宿主目录、写入稳定的 `00-dockroll.conf` include（`upstreams/*.conf` + `sites/*/current/conf/*.conf`），并对该容器执行 `docker compose up -d`
 - 应用 slot 加入 `dockroll` 网络，upstream 写容器 IP，不再需要宿主机端口池
 - sites 根目录、`static/`、`secrets/` 都被挂载，发布站点只是切软链 + reload
-- nginx 自身镜像升级走 `singleton` 部署（`x-dockroll.strategy: singleton`）；容器替换期间有几秒端口空窗
+- nginx 自身镜像升级通过配置完成：改 `nginx.image` 后重启 dockroll，启动时会重写 compose 并原地重建容器（80/443 不能共存，有几秒端口空窗）
 
 ### upstream 文件归属
 
@@ -199,7 +196,9 @@ dockroll version
 - 单文件；所有 service 必须写 `image:`（拒绝 `build:`），不允许 `network_mode`，只有主服务可以写 `ports`
 - `container_name` 会被删掉；主服务原有宿主端口映射搬到 `expose`，只保留 `127.0.0.1:<slot>:<target>`
 - 主服务：只有一个 service 时自动推断；多 service 用 `x-dockroll.service` 指定。目标端口：`x-dockroll.port`，否则取 `ports`/`expose` 里唯一的容器端口；端口里含 `${VAR}` 会被拒绝
-- `x-dockroll.strategy: singleton`（默认 `bluegreen`）用于入口 nginx 自身：保留原 `ports`、`container_name` 与网络，不分配 slot、不写 upstream。部署 = 拉新镜像 → 临时 compose 容器执行 `x-dockroll.validate`（默认 `nginx -t`）预校验 → `docker compose -p dockroll_<name> up -d` 原地重建 → 失败则用旧镜像回滚。容器替换期间有几秒端口空窗（80/443 不能两份共存），文档已写明
+- `x-dockroll.strategy` 选择部署策略：`singleton`（默认）或 `bluegreen`：
+  - `singleton`：固定单一 slot/项目（`dockroll_<name>_singleton`），`compose up` 原地替换容器，健康检查通过后更新单 server upstream；没有观察期与权重。容器替换期间有短暂空窗；失败时恢复上一份渲染的 compose，并恢复 upstream/服务记录。
+  - `bluegreen`：双 slot + 加权观察期（`canary_seconds`、`weight_new`、`weight_old` 只在此策略生效），观察期内自动回滚，零停机。
 - 这个顶层块设置每服务默认值（都可选，`config.yaml` 优先）：
 
   ```yaml
@@ -207,20 +206,19 @@ dockroll version
     service: web
     port: 80
     health_path: /healthz
-    canary_seconds: 120
-    weight_new: 9
-    weight_old: 1
     stop_timeout: 15
-    # strategy: singleton    # 用于入口 nginx 自身（保留端口与 container_name）
-    # validate: "nginx -t"   # singleton 预校验命令
+    # strategy: singleton    # 默认；bluegreen 为零停机
+    # canary_seconds: 120    # 仅 bluegreen
+    # weight_new: 9          # 仅 bluegreen
+    # weight_old: 1          # 仅 bluegreen
   ```
 
-- 每个 slot 是独立项目的 compose：`dockroll_<name>_<slot>`；相对路径按 `workdir`（或缺省时的落盘目录）解析。未显式 `name:` 的命名卷按 slot 各自独立——需要持久化的卷请写 `name:`/external，有状态服务不要放进被管理的 compose
+- 项目名：singleton 为 `dockroll_<name>_singleton`，bluegreen 为 `dockroll_<name>_<slot>`；相对路径按 `workdir`（或缺省时的落盘目录）解析。未显式 `name:` 的命名卷在 singleton 下固定不变，在 bluegreen 下按 slot 各自独立——需要持久化的卷请写 `name:`/external，有状态服务不要放进被管理的 compose
 - 你自己的 compose 文件不会被修改，其他项目照旧可以自己跑 `docker compose`
 
 ## slot 目录与日志
 
-每个 slot 渲染到 `<db 所在目录>/slots/<name>-<slot>/docker-compose.yml`（root 下也可经 `~/dockroll/<name>-<slot>` 进入），顶层带 `name: dockroll_<name>_<slot>`，可直接 `docker compose ps | logs | down` 管理（手动 `up` 时加 `--project-directory <workdir>`）。
+每个 slot 渲染到 `<db 所在目录>/slots/<name>-<slot>/docker-compose.yml`（root 下也可经 `~/dockroll/<name>-<slot>` 进入），顶层 `name:` 与 compose 项目一致（singleton 为 `dockroll_<name>_singleton`，bluegreen 为 `dockroll_<name>_<slot>`），可直接 `docker compose ps | logs | down` 管理（手动 `up` 时加 `--project-directory <workdir>`）。singleton 固定使用 `singleton` slot，日志在 `<name>-singleton/`。
 
 该目录同时是这次部署的排查转储：
 
@@ -246,7 +244,7 @@ dockroll version
 | `docker_host` | `unix:///var/run/docker.sock` | 也可用 `DOCKER_HOST` 环境变量 |
 | `port_pool` | `30000-50000` | 宿主机端口池（仅 host 端口方案）；每次部署随机取空闲端口 |
 | `nginx.mode` | `auto` | `auto` 自动探测；或强制 `host` / `docker` / `managed` |
-| `nginx.image` | `nginx:stable-alpine` | `mode: managed` 使用的镜像（也是 singleton 镜像升级目标） |
+| `nginx.image` | `nginx:stable-alpine` | `mode: managed` 使用的镜像；修改后重启 dockroll 生效 |
 | `nginx.sites_dir` | `/var/lib/dockroll/sites` | 站点 release 宿主目录（`<site>/releases/<id>/` + `current` 软链）；managed 模式挂到 `/etc/nginx/dockroll/sites` |
 | `nginx.secrets_dir` | `/var/lib/dockroll/secrets` | 通过 API 写入的 secret 目录（0600）；managed 模式只读挂到 `/etc/nginx/dockroll/secrets` |
 | `nginx.bootstrap_dir` | `/var/lib/dockroll/nginx/bootstrap` | 托管容器稳定 `00-dockroll.conf` 的宿主目录（挂到 `/etc/nginx/conf.d`） |

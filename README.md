@@ -23,14 +23,11 @@ CI and ops machines only talk to the CLI over SSH relay; the on-host CLI uses th
 
 ## How a deployment works
 
-A deploy request runs:
+A deploy request runs the strategy selected by `x-dockroll.strategy` (default `singleton`):
 
-1. Validate the compose file (stored per service), pull the primary image; skip if image ID and compose hash already match the running container
-2. Allocate a slot (a free port from `port_pool` or a short slot id) and render the slot compose (port/label/name rules in Compose rules)
-3. `docker compose -p dockroll_<name>_<slot> up -d`, then poll the primary container's health endpoint until 2xx
-4. Add the new slot to the nginx upstream (`weight=9` vs old `weight=1`), `nginx -t`, reload
-5. Canary window (`canary_seconds`): re-check the new primary container; tear the new slot down and restore the old upstream if it turns unhealthy
-6. Cut over to the new slot only, reload, then `docker compose down` the old slot and prune its image
+- **All strategies**: validate the compose file (stored per service), pull the primary image, skip if image ID and compose hash already match the running container, then render the compose.
+- **`singleton` (default)**: one fixed slot/project (`dockroll_<name>_singleton`); `docker compose up -d --remove-orphans` replaces the container in place; poll the new primary container's health endpoint until 2xx; write a single-server nginx upstream, update the service record and prune the old image. The old container stops before the new one starts, so expect a short gap until healthy; on failure the previous rendered compose is restored and the upstream refreshed to match.
+- **`bluegreen`** (`x-dockroll.strategy: bluegreen`): allocate a new slot (a free port from `port_pool` or a short slot id), bring it up, wait healthy, add it to the upstream (`weight_new` vs `weight_old`), re-check during the `canary_seconds` window (tear the new slot down and restore the old upstream if unhealthy), cut over to the new slot only, `down` the old slot and prune its image.
 
 > Long-lived connections (WebSocket, SSE): a reload keeps established connections and weights only affect new ones. Close them in your app on stop (e.g. a WebSocket close frame) so clients reconnect to the new slot; `stop_timeout` is the hard limit.
 
@@ -114,12 +111,12 @@ Secrets (TLS keys, htpasswd) go through `dockroll nginx secret put <name>` readi
 
 ### Managed nginx
 
-`nginx.mode: managed` makes dockroll run the entry nginx itself as a compose-managed singleton container (`dockroll-nginx`, project `dockroll-nginx`, network `dockroll`, ports 80/443):
+`nginx.mode: managed` makes dockroll run the entry nginx itself as its own compose project (`dockroll-nginx`, network `dockroll`, ports 80/443), independent of the deploy strategies:
 
-- startup creates the host directories, writes the stable `00-dockroll.conf` include (`upstreams/*.conf` + `sites/*/current/conf/*.conf`) and brings the container up;
+- startup creates the host directories, writes the stable `00-dockroll.conf` include (`upstreams/*.conf` + `sites/*/current/conf/*.conf`) and runs `docker compose up -d` for the container;
 - app slots join the `dockroll` network and are addressed by container IP, no host port pool needed;
 - `static/` and `secrets/` and the sites root are bind-mounted, so releasing a site only moves a symlink and reloads;
-- updating nginx's own image is a `singleton` deploy (`x-dockroll.strategy: singleton`); expect a short port gap while the container is replaced.
+- updating nginx's own image is a config change: set `nginx.image` and restart dockroll; startup regenerates the compose and recreates the container (short port gap while 80/443 cannot be shared).
 
 ### Upstream file ownership
 
@@ -199,7 +196,9 @@ dockroll version
 - One file, every service uses `image:` (`build:` is rejected), no `network_mode`, and only the primary service may declare `ports`
 - `container_name` is removed; the primary service's host port bindings are moved to `expose` and replaced by `127.0.0.1:<slot>:<target>`
 - Primary selection: a single service is inferred; with several, set `x-dockroll.service`. Target port: `x-dockroll.port`, else the unique container port in `ports`/`expose`. Port entries with `${VAR}` are rejected
-- `x-dockroll.strategy: singleton` (default `bluegreen`) is for the entry nginx itself: the original `ports`, `container_name` and networks are kept, no slot is allocated and no upstream is written. Deploy = pull new image, run `x-dockroll.validate` (default `nginx -t`) in a throwaway compose container, `docker compose -p dockroll_<name> up -d` in place, then roll back to the previous image on failure. Expect a short port gap during the container swap; 80/443 cannot be shared by two instances
+- `x-dockroll.strategy` picks the deployment strategy: `singleton` (default) or `bluegreen`:
+  - `singleton`: one fixed slot/project (`dockroll_<name>_singleton`), `compose up` replaces the container in place, a single-server upstream is updated after the health check; no canary/weights. Short gap while the container is swapped; on failure the previous rendered compose is restored and the upstream/service record are restored.
+  - `bluegreen`: two slots plus weighted canary (`canary_seconds`, `weight_new`, `weight_old` apply only here), automatic rollback during the canary window, zero downtime.
 - This block sets per-service defaults (all optional; `config.yaml` overrides win):
 
   ```yaml
@@ -207,20 +206,19 @@ dockroll version
     service: web
     port: 80
     health_path: /healthz
-    canary_seconds: 120
-    weight_new: 9
-    weight_old: 1
     stop_timeout: 15
-    # strategy: singleton    # for the entry nginx itself (keeps ports/container_name)
-    # validate: "nginx -t"   # singleton pre-validation command
+    # strategy: singleton    # default; bluegreen for zero-downtime
+    # canary_seconds: 120    # bluegreen only
+    # weight_new: 9          # bluegreen only
+    # weight_old: 1          # bluegreen only
   ```
 
-- Runs as its own compose project `dockroll_<name>_<slot>`; relative paths resolve against `workdir` (or the stored compose dir). Named volumes without an explicit `name:` are per-slot — use `name:`/external for persistent data, and keep stateful services out of the managed compose
+- Runs as its own compose project: `dockroll_<name>_singleton` for singleton, `dockroll_<name>_<slot>` for bluegreen; relative paths resolve against `workdir` (or the stored compose dir). Named volumes without an explicit `name:` are stable for singleton (fixed project) but per-slot for bluegreen — use `name:`/external for persistent data, and keep stateful services out of the managed compose
 - Your own compose file is never modified, and you can still run `docker compose` yourself for other projects
 
 ## Slot directory and logs
 
-Each slot is rendered to `<db dir>/slots/<name>-<slot>/docker-compose.yml` (root: also `~/dockroll/<name>-<slot>`), with a top-level `name: dockroll_<name>_<slot>`, so you can `cd` in and run `docker compose ps | logs | down` directly (add `--project-directory <workdir>` when bringing it up manually).
+Each slot is rendered to `<db dir>/slots/<name>-<slot>/docker-compose.yml` (root: also `~/dockroll/<name>-<slot>`), with a top-level `name:` matching its compose project (`dockroll_<name>_singleton` for singleton, `dockroll_<name>_<slot>` for bluegreen), so you can `cd` in and run `docker compose ps | logs | down` directly (add `--project-directory <workdir>` when bringing it up manually). Singleton always uses the fixed slot `singleton`; its logs live in `<name>-singleton/`.
 
 The same directory is the troubleshooting dump for that deployment:
 
@@ -246,7 +244,7 @@ The config file is optional (`/etc/dockroll/config.yaml`); built-in defaults app
 | `docker_host` | `unix:///var/run/docker.sock` | `DOCKER_HOST` env var works too |
 | `port_pool` | `30000-50000` | Host port pool (host-port scheme); a random free port is picked per deploy |
 | `nginx.mode` | `auto` | `auto` detect; or force `host` / `docker` / `managed` |
-| `nginx.image` | `nginx:stable-alpine` | Image for `mode: managed` (also the target of singleton image upgrades) |
+| `nginx.image` | `nginx:stable-alpine` | Image for `mode: managed`; apply changes by editing this and restarting dockroll |
 | `nginx.sites_dir` | `/var/lib/dockroll/sites` | Host directory of site releases (`<site>/releases/<id>/` + `current` symlink); mounted at `/etc/nginx/dockroll/sites` in managed mode |
 | `nginx.secrets_dir` | `/var/lib/dockroll/secrets` | Host directory for secrets written via the API (0600); mounted read-only at `/etc/nginx/dockroll/secrets` in managed mode |
 | `nginx.bootstrap_dir` | `/var/lib/dockroll/nginx/bootstrap` | Host directory holding the managed container's stable `00-dockroll.conf` (mounted at `/etc/nginx/conf.d`) |

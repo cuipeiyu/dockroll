@@ -1,8 +1,10 @@
-// Package deployer orchestrates compose-based deployments: pull the primary
-// image, render a per-slot compose file with a dockroll-allocated loopback
-// port, bring the slot up with docker compose, wait until healthy, weight
-// traffic towards it for a canary window, cut over, then tear down the old
-// slot and prune the old image.
+// Package deployer orchestrates compose-based deployments. Two strategies
+// share one pipeline:
+//   - singleton (default): pull the image, replace one fixed compose project in
+//     place, wait healthy, point the upstream at it; brief downtime.
+//   - bluegreen: pull the image, start a new slot next to the old one, wait
+//     healthy, weight traffic towards it for a canary window, cut over, then
+//     tear down the old slot and prune the old image.
 package deployer
 
 import (
@@ -445,7 +447,7 @@ func (d *Deployer) findPrimary(ctx context.Context, name, slot string) (*contain
 			continue
 		}
 		ref, err := d.inspectRef(ctx, c.ID)
-		if err == nil && ref.running && (ref.endpoint != "" || slot == "singleton") {
+		if err == nil && ref.running && ref.endpoint != "" {
 			return ref, nil
 		}
 	}
@@ -706,7 +708,7 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 	}
 
 	if parsed.Strategy == "singleton" {
-		slotDir := d.slotDir(name, "singleton")
+		slotDir := d.slotDir(name, singletonSlot)
 		if err := os.MkdirAll(slotDir, 0o755); err == nil {
 			if lerr := jl.bind(slotDir); lerr != nil {
 				log.Warn("write deploy logs", "dir", slotDir, "err", lerr)
@@ -1108,12 +1110,17 @@ func (d *Deployer) Reconcile(ctx context.Context) {
 			_ = d.dk.ContainerRemove(cctx, id, true)
 			cancel()
 		}
-		if cur != nil && cur.endpoint != "" && cur.slot != "singleton" {
+		if cur != nil && cur.endpoint != "" {
 			// Always reconcile the upstream against the current address scheme:
 			// changing nginx.mode/network changes the endpoint computed above,
 			// and WriteUpstream is a no-op when the file already matches.
+			weight := d.effWeightNew(s, nil)
+			if cur.slot == singletonSlot {
+				// singleton keeps a single unweighted server
+				weight = 0
+			}
 			_ = d.ng.WithLock(func() error {
-				content := d.ng.RenderUpstream(s.Name, []nginx.Server{d.mkServer(cur.endpoint, d.effWeightNew(s, nil))}, d.cfg.Defaults.Keepalive)
+				content := d.ng.RenderUpstream(s.Name, []nginx.Server{d.mkServer(cur.endpoint, weight)}, d.cfg.Defaults.Keepalive)
 				_, _, changed, werr := d.ng.WriteUpstream(s.Name, content)
 				if werr != nil {
 					d.log.Warn("reconcile: write upstream failed", "service", s.Name, "err", werr)
@@ -1134,6 +1141,7 @@ func (d *Deployer) Reconcile(ctx context.Context) {
 
 type ServiceView struct {
 	Name             string `json:"name"`
+	Strategy         string `json:"strategy"`
 	CurrentImage     string `json:"current_image"`
 	CurrentContainer string `json:"current_container"`
 	CurrentPort      int    `json:"current_port"`
@@ -1161,14 +1169,17 @@ func (d *Deployer) ListServices(ctx context.Context) ([]ServiceView, error) {
 		s := &svcs[i]
 		var xd *compose.DockrollExt
 		inferred := 0
+		strategy := ""
 		if src, rerr := os.ReadFile(d.sourcePath(s.Name)); rerr == nil {
 			if p, perr := compose.Parse(src); perr == nil {
 				xd = &p.Dockroll
 				inferred = p.TargetPort
+				strategy = p.Strategy
 			}
 		}
 		v := ServiceView{
 			Name:             s.Name,
+			Strategy:         strategy,
 			CurrentImage:     s.CurrentImage,
 			CurrentContainer: s.CurrentContainer,
 			CurrentPort:      s.CurrentPort,
@@ -1219,47 +1230,36 @@ func (d *Deployer) ReloadNginx(ctx context.Context) error {
 	return d.ng.WithLock(func() error { return d.ng.Reload(ctx) })
 }
 
-// singletonSlot is the fixed slot label used by singleton services. They keep
-// their original ports and container_name and never enter an upstream.
+// singletonSlot is the fixed slot label used by singleton deployments (the
+// default strategy): one compose project per service, replaced in place.
 const singletonSlot = "singleton"
 
-// singletonProjectName is the fixed compose project name for a singleton
-// service: dockroll_<name> (no slot suffix; there is only one instance).
-func singletonProjectName(name string) string {
-	return "dockroll_" + name
-}
-
-// runSingletonDeploy replaces a singleton service (typically nginx) in place:
-// pull the new image, pre-validate it in a throwaway container, recreate the
-// compose project keeping original ports/container_name, then roll back to the
-// previous image on failure. There is a short port gap while the container is
-// recreated; this is documented and deliberate (80/443 cannot be shared).
+// runSingletonDeploy replaces a service in place (default strategy): a single
+// fixed "singleton" project, no second instance and no canary/weights. Traffic is
+// routed to the live container via a single-server upstream, so there is a
+// short gap between compose stopping the old container and the new one passing
+// its health check. On failure the previous image is recreated and the service
+// record plus upstream are refreshed to match what is actually running.
 func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog.Logger, name string, svc *store.Service, image string, src []byte, parsed *compose.Parsed, projectDir string, setStep func(string), fail func(string, error), succeed func(string)) {
-	project := singletonProjectName(name)
+	project := projectName(name, singletonSlot)
 	slotDir := d.slotDir(name, singletonSlot)
 	slotPath := d.slotFile(name, singletonSlot)
-	primaryName := parsed.Primary
 
 	xd := &parsed.Dockroll
 	targetPort := d.effTargetPort(svc, xd, parsed.TargetPort)
-	healthPath := ""
-	if strings.TrimSpace(svc.HealthPath) != "" {
-		healthPath = svc.HealthPath
-	} else if strings.TrimSpace(xd.HealthPath) != "" {
-		healthPath = xd.HealthPath
+	if targetPort <= 0 {
+		fail("resolve target port", fmt.Errorf("cannot determine container port: set x-dockroll.port or services.%s.container_port", name))
+		return
 	}
+	healthPath := d.effHealthPath(svc, xd)
 	healthTimeout := time.Duration(d.cfg.Defaults.HealthTimeout) * time.Second
-	validateCmd := strings.TrimSpace(xd.Validate)
-	if validateCmd == "" {
-		validateCmd = "nginx -t"
-	}
-	validateArgs := strings.Fields(validateCmd)
 	stopTimeout := d.effStopTimeout(svc, xd)
-	jl.header("strategy: singleton | project: %s | validate: %s", project, validateCmd)
+	jl.header("strategy: singleton | project: %s", project)
 	jl.header("settings: target_port=%d health_path=%q stop_timeout=%ds workdir=%s",
 		targetPort, healthPath, stopTimeout, projectDir)
 
 	setStep("pull image")
+	jl.op("pull image %s", image)
 	if err := d.dk.ImagePull(ctx, image); err != nil {
 		fail("pull image", err)
 		return
@@ -1274,25 +1274,28 @@ func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog
 	if len(img.RepoDigests) > 0 {
 		jl.header("image digest: %s", strings.Join(img.RepoDigests, ", "))
 	}
-	hostPortText := "-"
-	if targetPort > 0 {
-		hostPortText = strconv.Itoa(targetPort)
-	}
-	jl.header("slot: %s | container port: %s | project: %s | dir: %s", singletonSlot, hostPortText, project, slotDir)
 
 	h := sha256.New()
 	_, _ = h.Write(src)
 	_, _ = h.Write([]byte("\n" + image))
 	specHash := hex.EncodeToString(h.Sum(nil)[:8])
+	jl.op("spec hash=%s", specHash)
 
 	var old *containerRef
 	if svc.CurrentContainer != "" {
 		if ref, err := d.inspectRef(ctx, svc.CurrentContainer); err == nil && ref.running {
 			old = ref
-			jl.op("current: container=%s image=%s", shortID(ref.id), ref.imageID)
+			jl.op("current: slot=%s container=%s endpoint=%s image=%s", ref.slot, shortID(ref.id), ref.endpoint, ref.imageID)
+		} else {
+			log.Warn("current container not usable", "container", svc.CurrentContainer, "err", err)
+			jl.op("current container %s not usable: %v", svc.CurrentContainer, err)
 		}
+	} else {
+		jl.op("no current container recorded")
 	}
-	if old != nil && old.imageID == img.ID && old.specHash == specHash {
+	// Only the singleton slot with identical image + compose counts as up to
+	// date; a different slot means the service is switching strategy.
+	if old != nil && old.slot == singletonSlot && old.imageID == img.ID && old.specHash == specHash {
 		if err := d.st.SetServiceCurrent(name, old.id, image, old.hostPort); err == nil {
 			succeed("already up to date")
 		} else {
@@ -1301,13 +1304,52 @@ func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog
 		return
 	}
 
-	// render + write compose for the new image
+	// Host-port scheme reuses the slot's recorded port for in-place replacement.
+	// When the previous deployment lives in another project (strategy switch) a
+	// fresh port is allocated so both projects can coexist until cut over.
+	slotPort := 0
+	allocated := false
+	if d.ng.Kind() == nginx.AddressHostPort {
+		switch {
+		case old != nil && old.slot == singletonSlot && old.hostPort > 0:
+			slotPort = old.hostPort
+		case old == nil && svc.CurrentPort > 0:
+			slotPort = svc.CurrentPort
+		default:
+			setStep("allocate port")
+			p, perr := d.allocPort(ctx, name)
+			if perr != nil {
+				fail("allocate port", perr)
+				return
+			}
+			slotPort = p
+			allocated = true
+		}
+	}
+	releaseAllocated := func() {
+		if allocated {
+			d.releasePort(slotPort)
+			allocated = false
+		}
+	}
+	hostPortText := "-"
+	if slotPort > 0 {
+		hostPortText = strconv.Itoa(slotPort)
+	}
+	jl.header("slot: %s | host port: %s | project: %s | dir: %s", singletonSlot, hostPortText, project, slotDir)
+
+	network := ""
+	if d.ng.Kind() == nginx.AddressNetwork {
+		network = d.ng.Network()
+	}
 	writeSlot := func(imgRef string) error {
 		rendered, rerr := compose.Render(src, compose.RenderInput{
+			SlotPort:    slotPort,
 			SlotID:      singletonSlot,
 			Service:     name,
 			Image:       imgRef,
 			TargetPort:  targetPort,
+			Network:     network,
 			ProjectDir:  projectDir,
 			SpecHash:    specHash,
 			ProjectName: project,
@@ -1321,50 +1363,103 @@ func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog
 		}
 		return nil
 	}
+	// Keep the previous singleton compose file: an in-place replace removes the
+	// old container, so a failed deploy must restore this exact rendered compose
+	// (its image, ports and settings), not just re-render the new source.
+	var prevRendered []byte
+	if old != nil && old.slot == singletonSlot {
+		if b, rerr := os.ReadFile(slotPath); rerr == nil && len(b) > 0 {
+			prevRendered = b
+		}
+	}
 	if err := writeSlot(image); err != nil {
+		releaseAllocated()
 		fail("render compose", err)
 		return
 	}
 	jl.op("rendered compose: %s", slotPath)
 
+	writeUpstream := func(endpoint string) error {
+		content := d.ng.RenderUpstream(name, []nginx.Server{d.mkServer(endpoint, 0)}, d.cfg.Defaults.Keepalive)
+		jl.op("write upstream %s:", d.ng.UpstreamPath(name))
+		jl.block("upstream content", string(content))
+		return d.ng.WithLock(func() error {
+			prev, existed, changed, werr := d.ng.WriteUpstream(name, content)
+			if werr != nil {
+				jl.op("write upstream failed: %v", werr)
+				return werr
+			}
+			if !changed {
+				jl.op("upstream file unchanged")
+				return nil
+			}
+			if rerr := d.ng.Reload(ctx); rerr != nil {
+				jl.op("nginx validate/reload failed: %v", rerr)
+				_ = d.ng.RestoreUpstream(name, prev, existed)
+				jl.op("restored previous upstream file")
+				return rerr
+			}
+			jl.op("nginx config validated (nginx -t) and reloaded")
+			return nil
+		})
+	}
+
 	rollback := func(step string, cause error) {
-		if old != nil && old.imageID != "" && old.imageID != img.ID && strings.TrimSpace(svc.CurrentImage) != "" {
-			jl.step("rollback: recreating with previous image %s", svc.CurrentImage)
-			if err := writeSlot(svc.CurrentImage); err != nil {
-				jl.op("rollback render failed: %v", err)
+		// Strategy switch: the previous deployment lives in another project and
+		// was never touched; drop the partial singleton project and keep it serving.
+		if old != nil && old.slot != "" && old.slot != singletonSlot {
+			jl.step("rollback: previous slot %s untouched; removing partial singleton project", old.slot)
+			d.teardownSlot(ctx, name, singletonSlot, projectDir, stopTimeout)
+			releaseAllocated()
+			fail(step, cause)
+			return
+		}
+		if old != nil && strings.TrimSpace(svc.CurrentImage) != "" &&
+			(len(prevRendered) > 0 || (old.imageID != "" && old.imageID != img.ID)) {
+			jl.step("rollback: restoring previous singleton deployment (image %s)", svc.CurrentImage)
+			if len(prevRendered) > 0 {
+				jl.block("rollback compose", string(prevRendered))
+				if werr := writeFileAtomic(slotPath, prevRendered, 0o644); werr != nil {
+					jl.op("rollback compose restore failed: %v", werr)
+					fail(step, cause)
+					return
+				}
+			} else if rerr := writeSlot(svc.CurrentImage); rerr != nil {
+				jl.op("rollback render failed: %v", rerr)
 				fail(step, cause)
 				return
 			}
-			if out, rerr := d.runCompose(ctx, "-p", project, "-f", slotPath, "--project-directory", projectDir, "up", "-d", "--remove-orphans"); rerr != nil {
+			if out, uerr := d.runCompose(ctx, "-p", project, "-f", slotPath, "--project-directory", projectDir, "up", "-d", "--remove-orphans"); uerr != nil {
 				jl.op("rollback up failed: %s", out)
-			} else if ref, ferr := d.findPrimary(ctx, name, singletonSlot); ferr != nil {
-				jl.op("rollback container not healthy: %v", ferr)
-			} else {
-				// compose recreated the container with a new id: keep the
-				// service record pointing at it so status/logs stay accurate.
-				if serr := d.st.SetServiceCurrent(name, ref.id, svc.CurrentImage, ref.hostPort); serr != nil {
-					jl.op("update service record after rollback failed: %v", serr)
-				}
-				jl.step("rollback finished with previous image %s", svc.CurrentImage)
+				fail(step, cause)
+				return
 			}
-		} else {
-			jl.step("rollback: no previous image, tearing down")
-			_, _ = d.runCompose(ctx, "-p", project, "-f", slotPath, "--project-directory", projectDir, "down", "--remove-orphans")
+			ref, ferr := d.findPrimary(ctx, name, singletonSlot)
+			if ferr != nil {
+				jl.op("rollback container not found: %v", ferr)
+				fail(step, cause)
+				return
+			}
+			// Network-mode replacement may assign a new IP; host-port keeps the
+			// same port. Refresh the upstream for whichever endpoint came back.
+			if ref.endpoint != "" {
+				if uerr := writeUpstream(ref.endpoint); uerr != nil {
+					jl.op("rollback: upstream refresh failed: %v", uerr)
+				}
+			}
+			if serr := d.st.SetServiceCurrent(name, ref.id, svc.CurrentImage, ref.hostPort); serr != nil {
+				jl.op("update service record after rollback failed: %v", serr)
+			}
+			jl.step("rollback finished with previous image %s", svc.CurrentImage)
+			fail(step, cause)
+			return
 		}
+		// First deploy (or nothing usable to roll back to): do not leave a
+		// half-started singleton project behind.
+		_, _ = d.runCompose(ctx, "-p", project, "-f", slotPath, "--project-directory", projectDir, "down", "--remove-orphans")
+		d.retireSlotDir(name, singletonSlot)
+		releaseAllocated()
 		fail(step, cause)
-	}
-
-	// Pre-validate the new image in a throwaway container with the same
-	// mounts/env/network as the service definition.
-	setStep("validate new image")
-	jl.step("pre-validate: %s", validateCmd)
-	preProject := project + "_validate"
-	preArgs := []string{"-p", preProject, "-f", slotPath, "--project-directory", projectDir, "run", "--rm", "--no-deps", primaryName}
-	preArgs = append(preArgs, validateArgs...)
-	if out, verr := d.runCompose(ctx, preArgs...); verr != nil {
-		jl.op("validation failed (details above): %s", out)
-		fail("validate new image", verr)
-		return
 	}
 
 	setStep("compose up")
@@ -1381,14 +1476,18 @@ func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog
 	}
 	jl.op("primary container: id=%s endpoint=%s image=%s", shortID(newRef.id), newRef.endpoint, newRef.imageID)
 
-	if healthPath != "" && newRef.endpoint != "" {
-		setStep("wait healthy")
-		healthStart := time.Now()
-		if err := d.waitHealthy(ctx, newRef.endpoint, healthPath, healthTimeout); err != nil {
-			rollback("wait healthy", err)
-			return
-		}
-		jl.step("healthy: http://%s%s is 2xx after %s", newRef.endpoint, healthPath, time.Since(healthStart).Round(time.Millisecond))
+	setStep("wait healthy")
+	healthStart := time.Now()
+	if err := d.waitHealthy(ctx, newRef.endpoint, healthPath, healthTimeout); err != nil {
+		rollback("wait healthy", err)
+		return
+	}
+	jl.step("healthy: http://%s%s is 2xx after %s", newRef.endpoint, healthPath, time.Since(healthStart).Round(time.Millisecond))
+
+	setStep("update upstream")
+	if err := writeUpstream(newRef.endpoint); err != nil {
+		rollback("update upstream", err)
+		return
 	}
 
 	setStep("update service")
@@ -1396,16 +1495,34 @@ func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog
 		log.Warn("update service record failed", "err", err)
 		jl.op("update service record failed: %v", err)
 	}
-	if old != nil && old.imageID != "" && old.imageID != img.ID {
-		setStep("prune old image")
-		gctx, gcancel := context.WithTimeout(context.Background(), 60*time.Second)
-		if err := d.dk.ImageRemove(gctx, old.imageID); err != nil {
-			log.Info("old image kept", "image", old.imageID, "reason", err.Error())
-			jl.op("old image %s kept: %v", old.imageID, err)
-		} else {
-			jl.op("old image %s removed", old.imageID)
+
+	if old != nil {
+		if old.slot != "" && old.slot != singletonSlot {
+			setStep("teardown old slot")
+			d.teardownSlot(ctx, name, old.slot, old.projectDir, stopTimeout)
+			jl.step("old slot %s retired", old.slot)
+		} else if old.slot == "" {
+			setStep("remove legacy container")
+			octx, cancel := context.WithTimeout(context.Background(), time.Duration(stopTimeout+15)*time.Second)
+			_ = d.dk.ContainerStop(octx, old.id, stopTimeout)
+			_ = d.dk.ContainerRemove(octx, old.id, true)
+			cancel()
+			jl.op("stopped and removed legacy container %s", shortID(old.id))
 		}
-		gcancel()
+		if old.hostPort > 0 && old.hostPort != slotPort {
+			d.releasePort(old.hostPort)
+		}
+		if old.imageID != "" && old.imageID != img.ID {
+			setStep("prune old image")
+			gctx, gcancel := context.WithTimeout(context.Background(), 60*time.Second)
+			if err := d.dk.ImageRemove(gctx, old.imageID); err != nil {
+				log.Info("old image kept", "image", old.imageID, "reason", err.Error())
+				jl.op("old image %s kept: %v", old.imageID, err)
+			} else {
+				jl.op("old image %s removed", old.imageID)
+			}
+			gcancel()
+		}
 	}
 	succeed("done")
 }

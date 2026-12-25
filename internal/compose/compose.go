@@ -16,17 +16,13 @@ import (
 // DockrollExt is the optional top-level x-dockroll block in a compose file.
 type DockrollExt struct {
 	Service       string `yaml:"service,omitempty"`
-	Strategy      string `yaml:"strategy,omitempty"` // bluegreen (default) | singleton
+	Strategy      string `yaml:"strategy,omitempty"` // singleton (default) | bluegreen
 	Port          *int   `yaml:"port,omitempty"`
 	HealthPath    string `yaml:"health_path,omitempty"`
 	CanarySeconds *int   `yaml:"canary_seconds,omitempty"`
 	WeightNew     *int   `yaml:"weight_new,omitempty"`
 	WeightOld     *int   `yaml:"weight_old,omitempty"`
 	StopTimeout   *int   `yaml:"stop_timeout,omitempty"`
-	// Validate is the command run in a throwaway container against the new
-	// image before a singleton service replaces the running container
-	// (default "nginx -t").
-	Validate string `yaml:"validate,omitempty"`
 }
 
 type composeFile struct {
@@ -54,7 +50,7 @@ type service struct {
 // Parsed is the result of parsing a compose file.
 type Parsed struct {
 	Primary    string      // name of the primary service
-	Strategy   string      // "bluegreen" (default) or "singleton"
+	Strategy   string      // "singleton" (default) or "bluegreen"
 	Image      string      // primary service image as written in the compose file
 	TargetPort int         // container port inferred from ports/expose (0 if none or ambiguous)
 	Dockroll   DockrollExt // top-level x-dockroll block (zero value when absent)
@@ -124,28 +120,18 @@ func parseFile(src []byte) (*composeFile, *Parsed, error) {
 
 	strategy := strings.ToLower(strings.TrimSpace(xd.Strategy))
 	if strategy == "" {
-		strategy = "bluegreen"
+		strategy = "singleton"
 	}
 	switch strategy {
-	case "bluegreen", "singleton":
+	case "singleton", "bluegreen":
 	default:
-		return nil, nil, fmt.Errorf("x-dockroll.strategy %q is not supported (want bluegreen or singleton)", xd.Strategy)
+		return nil, nil, fmt.Errorf("x-dockroll.strategy %q is not supported (want singleton or bluegreen)", xd.Strategy)
 	}
 
 	ps := f.Services[primary]
-	target := 0
-	if strategy == "singleton" {
-		// Singleton keeps the original ports; the target port is optional and
-		// only used for labels/labels-based checks.
-		if t, terr := inferTargetPort(ps); terr == nil {
-			target = t
-		}
-	} else {
-		var err error
-		target, err = inferTargetPort(ps)
-		if err != nil {
-			return nil, nil, fmt.Errorf("primary service %q: %w", primary, err)
-		}
+	target, err := inferTargetPort(ps)
+	if err != nil {
+		return nil, nil, fmt.Errorf("primary service %q: %w", primary, err)
 	}
 
 	parsed := &Parsed{
@@ -389,8 +375,7 @@ func Render(src []byte, in RenderInput) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	singleton := parsed.Strategy == "singleton"
-	if !singleton && in.TargetPort <= 0 {
+	if in.TargetPort <= 0 {
 		return nil, fmt.Errorf("target port is not resolved; set x-dockroll.port")
 	}
 	primaryName := parsed.Primary
@@ -404,41 +389,36 @@ func Render(src []byte, in RenderInput) ([]byte, error) {
 	}
 
 	slotPort := 0
-	if in.SlotPort > 0 && !singleton {
+	if in.SlotPort > 0 {
 		slotPort = in.SlotPort
 	}
 
-	if singleton {
-		// Singleton services keep their original ports, container_name and
-		// networks: there is exactly one instance and no slot switching.
-	} else {
-		// Validate container port lists before rewriting.
-		portNums, err := containerPorts(primary.Ports)
-		if err != nil {
-			return nil, fmt.Errorf("primary service %q ports: %w", primaryName, err)
-		}
-		expose, err := normalizeExpose(primary.Expose, portNums)
-		if err != nil {
-			return nil, fmt.Errorf("primary service %q expose: %w", primaryName, err)
-		}
+	// Validate container port lists before rewriting.
+	portNums, err := containerPorts(primary.Ports)
+	if err != nil {
+		return nil, fmt.Errorf("primary service %q ports: %w", primaryName, err)
+	}
+	expose, err := normalizeExpose(primary.Expose, portNums)
+	if err != nil {
+		return nil, fmt.Errorf("primary service %q expose: %w", primaryName, err)
+	}
 
-		// Rewrite the primary service: host bindings move to expose, only the
-		// dockroll-allocated loopback port remains in ports.
-		primary.Ports = nil
-		if len(expose) > 0 {
-			primary.Expose = make([]any, len(expose))
-			for i, e := range expose {
-				primary.Expose[i] = e
-			}
+	// Rewrite the primary service: host bindings move to expose, only the
+	// dockroll-allocated loopback port remains in ports.
+	primary.Ports = nil
+	if len(expose) > 0 {
+		primary.Expose = make([]any, len(expose))
+		for i, e := range expose {
+			primary.Expose[i] = e
 		}
-		if slotPort > 0 {
-			primary.Ports = []any{fmt.Sprintf("127.0.0.1:%d:%d", slotPort, in.TargetPort)}
-		}
+	}
+	if slotPort > 0 {
+		primary.Ports = []any{fmt.Sprintf("127.0.0.1:%d:%d", slotPort, in.TargetPort)}
+	}
 
-		// container_name is not unique across slots.
-		for _, s := range f.Services {
-			s.ContainerName = ""
-		}
+	// container_name is not unique across slots.
+	for _, s := range f.Services {
+		s.ContainerName = ""
 	}
 
 	// Labels: all services get service+slot; the primary gets routing metadata.

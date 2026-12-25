@@ -24,6 +24,7 @@ import (
 
 const fixtureServices = `{"services":[{
   "name":"api",
+  "strategy":"singleton",
   "current_image":"app:2",
   "current_container":"cid-123",
   "current_port":30001,
@@ -126,7 +127,7 @@ func TestServicesTableAndJSON(t *testing.T) {
 	if code != 0 || errb != "" {
 		t.Fatalf("code=%d stderr=%q", code, errb)
 	}
-	for _, want := range []string{"NAME", "api", "app:2", "127.0.0.1:30001", "yes", "120s"} {
+	for _, want := range []string{"NAME", "STRATEGY", "api", "singleton", "app:2", "127.0.0.1:30001", "yes", "120s"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("table output missing %q:\n%s", want, out)
 		}
@@ -152,7 +153,7 @@ func TestStatus(t *testing.T) {
 	if code != 0 || errb != "" {
 		t.Fatalf("code=%d stderr=%q", code, errb)
 	}
-	for _, want := range []string{"name:", "api", "slot:", "30001", "slot_dir:", "weight_new:", "9"} {
+	for _, want := range []string{"name:", "api", "strategy:", "singleton", "slot:", "30001", "slot_dir:", "weight_new:", "9"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("status output missing %q:\n%s", want, out)
 		}
