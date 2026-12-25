@@ -1249,7 +1249,10 @@ func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog
 		validateCmd = "nginx -t"
 	}
 	validateArgs := strings.Fields(validateCmd)
+	stopTimeout := d.effStopTimeout(svc, xd)
 	jl.header("strategy: singleton | project: %s | validate: %s", project, validateCmd)
+	jl.header("settings: target_port=%d health_path=%q stop_timeout=%ds workdir=%s",
+		targetPort, healthPath, stopTimeout, projectDir)
 
 	setStep("pull image")
 	if err := d.dk.ImagePull(ctx, image); err != nil {
@@ -1263,6 +1266,9 @@ func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog
 		return
 	}
 	jl.header("image id: %s", img.ID)
+	if len(img.RepoDigests) > 0 {
+		jl.header("image digest: %s", strings.Join(img.RepoDigests, ", "))
+	}
 	hostPortText := "-"
 	if targetPort > 0 {
 		hostPortText = strconv.Itoa(targetPort)

@@ -164,15 +164,20 @@ func (m *Manager) Push(ctx context.Context, site string, body io.Reader, checks 
 		return nil, err
 	}
 	target := filepath.Join(releasesDir, mf.ID)
+	preExisting := false
 	if _, statErr := os.Stat(target); statErr == nil {
 		// Same content already stored: drop the staging copy.
 		_ = os.RemoveAll(staging)
+		preExisting = true
 	} else if err := os.Rename(staging, target); err != nil {
 		return nil, fmt.Errorf("store release %s: %w", mf.ID, err)
 	}
 	// os.MkdirTemp creates the staging directory 0700; nginx workers run as an
 	// unprivileged user and must be able to traverse the release tree.
 	if err := os.Chmod(target, 0o755); err != nil {
+		if !preExisting {
+			_ = os.RemoveAll(target)
+		}
 		return nil, err
 	}
 
@@ -217,6 +222,11 @@ func (m *Manager) Push(ctx context.Context, site string, body io.Reader, checks 
 		return nil
 	})
 	if aerr != nil {
+		// A rejected candidate must not stay behind as a dangling release
+		// directory; it would pollute status counts and retention slots.
+		if !preExisting {
+			_ = os.RemoveAll(target)
+		}
 		return nil, aerr
 	}
 	return res, nil
@@ -290,13 +300,17 @@ func (m *Manager) List() ([]SiteStatus, error) {
 			if !r.IsDir() || strings.HasPrefix(r.Name(), ".") {
 				continue
 			}
-			info := ReleaseInfo{ID: r.Name(), Current: r.Name() == cur}
-			if mf := readManifest(filepath.Join(siteDir, "releases", r.Name())); mf != nil {
-				info.CreatedAt = mf.CreatedAt
-				info.ConfHash = mf.ConfHash
-				info.StaticHash = mf.StaticHash
+			mf := readManifest(filepath.Join(siteDir, "releases", r.Name()))
+			if mf == nil {
+				continue // incomplete directory, not a stored release
 			}
-			st.Releases = append(st.Releases, info)
+			st.Releases = append(st.Releases, ReleaseInfo{
+				ID:         r.Name(),
+				CreatedAt:  mf.CreatedAt,
+				ConfHash:   mf.ConfHash,
+				StaticHash: mf.StaticHash,
+				Current:    r.Name() == cur,
+			})
 		}
 		sort.Slice(st.Releases, func(i, j int) bool { return st.Releases[i].CreatedAt > st.Releases[j].CreatedAt })
 		out = append(out, st)
@@ -471,28 +485,33 @@ func (m *Manager) prune(releasesDir, cur, prev string) {
 		if !r.IsDir() || strings.HasPrefix(r.Name(), ".") {
 			continue
 		}
-		created := ""
-		if mf := readManifest(filepath.Join(releasesDir, r.Name())); mf != nil {
-			created = mf.CreatedAt
+		mf := readManifest(filepath.Join(releasesDir, r.Name()))
+		if mf == nil {
+			// Not a complete release (leftover from an interrupted push):
+			// drop it instead of letting it consume a retention slot.
+			_ = os.RemoveAll(filepath.Join(releasesDir, r.Name()))
+			continue
 		}
-		list = append(list, rel{r.Name(), created})
+		list = append(list, rel{r.Name(), mf.CreatedAt})
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].created > list[j].created })
-	keep := map[string]bool{cur: true}
+	limit := m.keepCount()
+	keep := map[string]bool{}
+	if cur != "" {
+		keep[cur] = true
+	}
 	if prev != "" {
 		keep[prev] = true
 	}
-	n := 0
 	for _, r := range list {
-		if n < m.keepCount() {
+		if keep[r.id] {
+			continue
+		}
+		if len(keep) < limit {
 			keep[r.id] = true
-			n++
+			continue
 		}
-	}
-	for _, r := range list {
-		if !keep[r.id] {
-			_ = os.RemoveAll(filepath.Join(releasesDir, r.id))
-		}
+		_ = os.RemoveAll(filepath.Join(releasesDir, r.id))
 	}
 }
 

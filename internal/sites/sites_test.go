@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -157,6 +158,9 @@ func TestPushValidateFailureRollsBack(t *testing.T) {
 	if cur != r1.Release {
 		t.Fatalf("current = %q, want %q", cur, r1.Release)
 	}
+	if ents, _ := os.ReadDir(filepath.Join(root, "api", "releases")); len(ents) != 1 {
+		t.Fatalf("rejected release must be removed from disk, entries=%d", len(ents))
+	}
 	if fake.reloads != 1 {
 		t.Fatalf("reloads = %d, want 1 (failed push must not reload)", fake.reloads)
 	}
@@ -300,5 +304,46 @@ func TestListAndPutSecret(t *testing.T) {
 		if _, err := m.PutSecret(bad, strings.NewReader("x")); err == nil {
 			t.Fatalf("secret name %q should be rejected", bad)
 		}
+	}
+}
+
+func TestPruneRetainsLimitAndDropsIncompleteDirs(t *testing.T) {
+	root := t.TempDir()
+	fake := &fakeNginx{}
+	m := New(root, filepath.Join(root, "secrets"), fake, nil)
+	m.settle = 0
+	m.checkRetry = 0
+	ctx := context.Background()
+	// Seed an incomplete release directory as left behind by an interrupted push.
+	incomplete := filepath.Join(root, "api", "releases", "incomplete")
+	if err := os.MkdirAll(incomplete, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := m.Push(ctx, "api", tarOf(t, map[string]string{
+			"conf/a.conf":  "ok",
+			"static/d.txt": fmt.Sprintf("v%d", i),
+		}, false), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ents, err := os.ReadDir(filepath.Join(root, "api", "releases"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ents) != 3 {
+		t.Fatalf("releases on disk = %d, want 3", len(ents))
+	}
+	if _, err := os.Stat(incomplete); !os.IsNotExist(err) {
+		t.Fatalf("incomplete dir should be removed: %v", err)
+	}
+	st, err := m.List()
+	if err != nil || len(st) != 1 || len(st[0].Releases) != 3 {
+		t.Fatalf("status: %+v err=%v", st, err)
+	}
+	cur, _ := currentRelease(filepath.Join(root, "api"))
+	prev := readPrevious(filepath.Join(root, "api"))
+	if cur == "" || prev == "" {
+		t.Fatalf("cur=%q prev=%q", cur, prev)
 	}
 }
