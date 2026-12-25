@@ -44,7 +44,7 @@ jobs:
             done
           done
           cd dist
-          sha256sum dockroll-* dockroll-agent-* > SHA256SUMS
+          sha256sum dockroll-* > SHA256SUMS
           cat SHA256SUMS
 
       - name: Publish GitHub Release
