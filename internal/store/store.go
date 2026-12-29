@@ -44,6 +44,18 @@ CREATE TABLE IF NOT EXISTS deployments (
   finished_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_deployments_created ON deployments(created_at);
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued',
+  step TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  payload TEXT NOT NULL DEFAULT '',
+  result TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  finished_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 `
 
 func now() string { return time.Now().UTC().Format(time.RFC3339) }
@@ -245,6 +257,143 @@ func (s *Store) MarkInterruptedDeployments() error {
 	_, err := s.db.Exec(`UPDATE deployments SET status='failed', error=?, step='interrupted', finished_at=? WHERE status IN ('queued','running')`,
 		"interrupted by daemon restart", now())
 	return err
+}
+
+// Task is one entry in the serial background task queue shared by deploy and
+// nginx config apply jobs.
+type Task struct {
+	ID         string `json:"task_id"`
+	Kind       string `json:"kind"`
+	Status     string `json:"status"`
+	Step       string `json:"step"`
+	Error      string `json:"error,omitempty"`
+	Payload    string `json:"payload,omitempty"`
+	Result     string `json:"result,omitempty"`
+	CreatedAt  string `json:"created_at"`
+	FinishedAt string `json:"finished_at,omitempty"`
+}
+
+// CreateTask inserts a queued task.
+func (s *Store) CreateTask(id, kind, payload string) error {
+	_, err := s.db.Exec(`INSERT INTO tasks(id, kind, status, step, payload, created_at) VALUES(?,?,?,?,?,?)`,
+		id, kind, "queued", "queued", payload, now())
+	return err
+}
+
+// NextQueuedTask returns the oldest queued task, or nil when the queue is idle.
+func (s *Store) NextQueuedTask() (*Task, error) {
+	row := s.db.QueryRow(`SELECT id, kind, status, step, error, payload, result, created_at, finished_at
+		FROM tasks WHERE status='queued' ORDER BY rowid LIMIT 1`)
+	return scanTask(row)
+}
+
+// ClaimTask atomically moves a queued task to running.
+func (s *Store) ClaimTask(id string) (bool, error) {
+	res, err := s.db.Exec(`UPDATE tasks SET status='running', step='running' WHERE id=? AND status='queued'`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func (s *Store) UpdateTaskStep(id, step, errMsg string) error {
+	_, err := s.db.Exec(`UPDATE tasks SET step=?, error=? WHERE id=?`, step, errMsg, id)
+	return err
+}
+
+func (s *Store) FinishTask(id, status, step, errMsg string) error {
+	_, err := s.db.Exec(`UPDATE tasks SET status=?, step=?, error=?, finished_at=? WHERE id=?`,
+		status, step, errMsg, now(), id)
+	return err
+}
+
+func (s *Store) GetTask(id string) (*Task, error) {
+	row := s.db.QueryRow(`SELECT id, kind, status, step, error, payload, result, created_at, finished_at FROM tasks WHERE id=?`, id)
+	return scanTask(row)
+}
+
+// SetTaskResult records a result reference (e.g. the deployment job id) on a
+// task. It is kept when FinishTask marks the task done.
+func (s *Store) SetTaskResult(id, result string) error {
+	_, err := s.db.Exec(`UPDATE tasks SET result=? WHERE id=?`, result, id)
+	return err
+}
+
+// ActiveTaskCount returns the number of queued or running tasks.
+func (s *Store) ActiveTaskCount() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM tasks WHERE status IN ('queued','running')`).Scan(&n)
+	return n, err
+}
+
+// ListTasks returns the newest tasks first (limited).
+func (s *Store) ListTasks(limit int) ([]Task, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.Query(`SELECT id, kind, status, step, error, payload, result, created_at, finished_at
+		FROM tasks ORDER BY rowid DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Task{}
+	for rows.Next() {
+		var t Task
+		if err := rows.Scan(&t.ID, &t.Kind, &t.Status, &t.Step, &t.Error, &t.Payload, &t.Result, &t.CreatedAt, &t.FinishedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// FailRunningTasks marks tasks left running by a daemon crash as failed.
+func (s *Store) FailRunningTasks() error {
+	_, err := s.db.Exec(`UPDATE tasks SET status='failed', step='interrupted', error=?, finished_at=? WHERE status='running'`,
+		"interrupted by daemon restart", now())
+	return err
+}
+
+// QueuedTasks returns tasks waiting to run, oldest first.
+func (s *Store) QueuedTasks() ([]Task, error) {
+	return s.tasksByStatus("status='queued'")
+}
+
+// ActiveTasks returns queued or running tasks, oldest first.
+func (s *Store) ActiveTasks() ([]Task, error) {
+	return s.tasksByStatus("status IN ('queued','running')")
+}
+
+func (s *Store) tasksByStatus(where string) ([]Task, error) {
+	rows, err := s.db.Query(`SELECT id, kind, status, step, error, payload, result, created_at, finished_at
+		FROM tasks WHERE ` + where + ` ORDER BY rowid`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Task{}
+	for rows.Next() {
+		var t Task
+		if err := rows.Scan(&t.ID, &t.Kind, &t.Status, &t.Step, &t.Error, &t.Payload, &t.Result, &t.CreatedAt, &t.FinishedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func scanTask(row interface{ Scan(...any) error }) (*Task, error) {
+	var t Task
+	err := row.Scan(&t.ID, &t.Kind, &t.Status, &t.Step, &t.Error, &t.Payload, &t.Result, &t.CreatedAt, &t.FinishedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
 }
 
 // ListActiveDeployments returns jobs that are queued or running.

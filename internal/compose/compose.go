@@ -105,7 +105,7 @@ func parseFile(src []byte) (*composeFile, *Parsed, error) {
 			return nil, nil, fmt.Errorf("service %q is empty", n)
 		}
 		if s.Build != nil {
-			return nil, nil, fmt.Errorf("service %q uses build; dockroll requires a prebuilt image: field", n)
+			return nil, nil, fmt.Errorf("service %q uses build; dockroll requires a prebuilt image (remove build and set image)", n)
 		}
 		if s.NetworkMode != "" {
 			return nil, nil, fmt.Errorf("service %q uses network_mode, which is not supported", n)

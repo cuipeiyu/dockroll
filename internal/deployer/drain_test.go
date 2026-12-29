@@ -1,18 +1,17 @@
 package deployer
 
-import (
-	"errors"
-	"testing"
-)
+import "testing"
 
-func TestDrainRejectsNewDeployments(t *testing.T) {
+func TestDrainLatchesDrainingFlag(t *testing.T) {
 	d := &Deployer{}
+	if d.Draining() {
+		t.Fatal("fresh deployer must not be draining")
+	}
 	if !d.DrainIfIdle() {
 		t.Fatal("fresh deployer should be idle")
 	}
-	_, _, err := d.Deploy("api", "app:1", "", "")
-	if !errors.Is(err, ErrDraining) {
-		t.Fatalf("expected ErrDraining, got %v", err)
+	if !d.Draining() {
+		t.Fatal("draining flag must latch")
 	}
 }
 
@@ -25,9 +24,8 @@ func TestDrainIfIdleWaitsForActiveJobs(t *testing.T) {
 	if d.DrainIfIdle() {
 		t.Fatal("must not report idle while a deployment is active")
 	}
-	// Draining must already be latched so new jobs are rejected.
-	if _, _, err := d.Deploy("api", "app:1", "", ""); !errors.Is(err, ErrDraining) {
-		t.Fatalf("expected ErrDraining while waiting for active jobs, got %v", err)
+	if !d.Draining() {
+		t.Fatal("draining must already be latched while waiting for active jobs")
 	}
 
 	d.activeMu.Lock()

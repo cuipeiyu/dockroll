@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -29,10 +30,11 @@ import (
 	"github.com/cuipeiyu/dockroll/internal/deployer"
 	"github.com/cuipeiyu/dockroll/internal/docker"
 	"github.com/cuipeiyu/dockroll/internal/nginx"
+	"github.com/cuipeiyu/dockroll/internal/nginxconf"
 	"github.com/cuipeiyu/dockroll/internal/server"
-	"github.com/cuipeiyu/dockroll/internal/sites"
 	"github.com/cuipeiyu/dockroll/internal/store"
 	"github.com/cuipeiyu/dockroll/internal/upgrader"
+	"github.com/cuipeiyu/dockroll/internal/worker"
 )
 
 var version = "dev"
@@ -171,8 +173,25 @@ func runServe(args []string) {
 		fatalf("%v", err)
 	}
 
-	if strings.EqualFold(strings.TrimSpace(cfg.Nginx.Mode), "managed") {
-		mnc, merr := nginx.EnsureManaged(ctx, cfg.Nginx, filepath.Dir(cfg.DBPath), logger)
+	dataDir := filepath.Dir(cfg.DBPath)
+	ncMgr := nginxconf.New(nginxconf.Options{
+		DataDir:     dataDir,
+		RootDir:     cfg.Nginx.RootDir,
+		UploadsDir:  filepath.Join(dataDir, "uploads"),
+		SecretsDir:  cfg.Nginx.SecretsDir,
+		Image:       cfg.Nginx.Image,
+		Keepalive:   cfg.Defaults.Keepalive,
+		MaxFails:    cfg.Defaults.MaxFails,
+		FailTimeout: cfg.Defaults.FailTimeout,
+		Nginx:       cfg.Nginx,
+		Log:         logger,
+	})
+	if err := ncMgr.Init(ctx); err != nil {
+		fatalf("init nginx config manager: %v", err)
+	}
+	managed := strings.EqualFold(strings.TrimSpace(cfg.Nginx.Mode), "managed")
+	if managed {
+		mnc, merr := nginx.EnsureManaged(ctx, cfg.Nginx, dataDir, ncMgr.ActiveDir(), logger)
 		if merr != nil {
 			fatalf("managed nginx: %v", merr)
 		}
@@ -181,32 +200,179 @@ func runServe(args []string) {
 			"container", cfg.Nginx.Container,
 			"network", cfg.Nginx.Network,
 			"image", cfg.Nginx.Image,
-			"sites_dir", cfg.Nginx.SitesDir)
+			"root_dir", cfg.Nginx.RootDir,
+			"active_dir", ncMgr.ActiveDir())
 	}
 
 	ng, err := nginx.New(ctx, cfg.Nginx, dk)
 	if err != nil {
 		fatalf("detect nginx: %v", err)
 	}
+	if managed {
+		ng.SetUpstreamDirFunc(func() string { return ncMgr.ActiveUpstreamDir() })
+	} else {
+		// Host mode writes live upstreams to /etc/nginx/upstreams; mirror them
+		// into the active working directory so config reverts stay current.
+		ng.SetUpstreamMirrorDirFunc(func() string { return ncMgr.ActiveUpstreamDir() })
+	}
+	ncMgr.SetReloadNginx(func(rctx context.Context) error { return ng.Reload(rctx) })
 	logger.Info("nginx detected",
 		"mode", ng.Mode(),
 		"address_plan", string(ng.Kind()),
 		"network", ng.Network(),
 		"upstream_dir", ng.UpstreamDir(),
 	)
-	if ok, ierr := ng.HasUpstreamInclude(ctx); ierr == nil && !ok {
-		logger.Warn("nginx config does not include the upstream directory; add it inside http {}",
-			"expected", fmt.Sprintf("include %s/*.conf;", ng.UpstreamDir()))
-	}
 
 	dep, err := deployer.New(cfg, st, dk, ng, logger, version)
 	if err != nil {
 		fatalf("init deployer: %v", err)
 	}
 	dep.Reconcile(ctx)
+	ncMgr.SetLive(dep.LiveServers, dep.ServiceNames)
+	// keepUploads lists the upload directories still in use: the service's
+	// project directory and the project directory of any running container
+	// (a failed deploy restores the previous recorded workdir, but the old
+	// container is the ultimate authority for what is still mounted).
+	keepUploads := func() map[string]bool {
+		keep := map[string]bool{}
+		svcs, lerr := st.ListServices()
+		if lerr == nil {
+			for i := range svcs {
+				if svcs[i].Workdir != "" {
+					keep[svcs[i].Workdir] = true
+				}
+			}
+		}
+		if cs, cerr := dk.ContainerList(ctx, true, []string{deployer.LabelProjectDir}); cerr == nil {
+			for i := range cs {
+				if dir := cs[i].Labels[deployer.LabelProjectDir]; dir != "" {
+					keep[dir] = true
+				}
+			}
+		}
+		return keep
+	}
+	// Bluegreen canary windows continue after the worker task has ended, so
+	// prune again once the background deployment job reaches its end state.
+	dep.SetOnDeployDone(func() { ncMgr.PruneUploads(keepUploads()) })
+	if managed {
+		containerName := cfg.Nginx.Container
+		ncMgr.SetWaitUp(func(cctx context.Context) error {
+			deadline := time.Now().Add(20 * time.Second)
+			for {
+				list, lerr := dk.ContainerList(cctx, false, nil)
+				if lerr == nil {
+					for _, c := range list {
+						for _, n := range c.Names {
+							if strings.TrimPrefix(n, "/") == containerName && c.State == "running" {
+								return nil
+							}
+						}
+					}
+				}
+				if time.Now().After(deadline) {
+					if lerr != nil {
+						return lerr
+					}
+					return fmt.Errorf("managed nginx container %s is not running", containerName)
+				}
+				select {
+				case <-cctx.Done():
+					return cctx.Err()
+				case <-time.After(300 * time.Millisecond):
+				}
+			}
+		})
+	}
 
-	siteMgr := sites.New(cfg.Nginx.SitesDir, cfg.Nginx.SecretsDir, ng, logger)
-	handler := server.New(st, dep, siteMgr, logger, version)
+	if err := st.FailRunningTasks(); err != nil {
+		logger.Warn("mark interrupted tasks", "err", err)
+	}
+	// Uploads referenced by still-queued tasks survive a restart; anything
+	// else with leftover metadata (interrupted apply, failed deploy) is stale.
+	pendingUploads := map[string]bool{}
+	if queued, qerr := st.QueuedTasks(); qerr == nil {
+		for i := range queued {
+			var p struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal([]byte(queued[i].Payload), &p) == nil && p.ID != "" {
+				pendingUploads[p.ID] = true
+			}
+		}
+	}
+	ncMgr.ReconcileUploads(pendingUploads, keepUploads())
+	w := worker.New(st, map[string]worker.Handler{
+		"nginx-apply": func(tctx context.Context, task *store.Task) (string, error) {
+			var p struct {
+				ID     string   `json:"id"`
+				Checks []string `json:"checks"`
+			}
+			if err := json.Unmarshal([]byte(task.Payload), &p); err != nil {
+				return "parse payload", err
+			}
+			res, err := ncMgr.ApplyUpload(tctx, p.ID, p.Checks)
+			if err != nil {
+				ncMgr.DiscardUpload(p.ID)
+				return "apply nginx config", err
+			}
+			return "active " + res.ActiveID, nil
+		},
+		"deploy": func(tctx context.Context, task *store.Task) (string, error) {
+			var p struct {
+				ID      string `json:"id"`
+				Service string `json:"service"`
+				Image   string `json:"image"`
+			}
+			if err := json.Unmarshal([]byte(task.Payload), &p); err != nil {
+				return "parse payload", err
+			}
+			// Whether the deploy succeeds, fails or is rejected, the bundle is
+			// no longer a pending upload: on success its directory becomes the
+			// service workdir, on failure the previous workdir is restored and
+			// an unreferenced bundle is pruned.
+			defer func() {
+				ncMgr.ForgetUpload(p.ID)
+				ncMgr.PruneUploads(keepUploads())
+			}()
+			workdir := ncMgr.UploadDir(p.ID)
+			var src []byte
+			var rerr error
+			for _, name := range []string{"docker-compose.yml", "compose.yml"} {
+				src, rerr = os.ReadFile(filepath.Join(workdir, name))
+				if rerr == nil {
+					break
+				}
+			}
+			if rerr != nil {
+				return "load compose", fmt.Errorf("compose file not found in deploy bundle %s: %w", p.ID, rerr)
+			}
+			jobID, busy, derr := dep.Deploy(p.Service, p.Image, string(src), workdir)
+			if derr != nil {
+				return "enqueue deploy", derr
+			}
+			if busy {
+				return "enqueue deploy", fmt.Errorf("a deployment is already in progress for service %s", p.Service)
+			}
+			_ = st.SetTaskResult(task.ID, jobID)
+			status, step, errMsg, detached, werr := dep.WaitDeploymentDetached(tctx, jobID)
+			if werr != nil {
+				return "wait deploy", werr
+			}
+			if detached {
+				// The canary window keeps running in the background; the serial
+				// task queue is released for the next task.
+				return fmt.Sprintf("canary running (job %s)", jobID), nil
+			}
+			if status != "succeeded" {
+				return step, fmt.Errorf("deployment %s %s: %s", jobID, status, errMsg)
+			}
+			return step, nil
+		},
+	}, logger)
+	go w.Run(ctx)
+
+	handler := server.New(st, dep, ncMgr, w.Notify, logger, version)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -245,7 +411,7 @@ func runServe(args []string) {
 	}
 
 	restartCh := make(chan struct{}, 1)
-	go watchRestartMarker(ctx, dep, logger, func() {
+	go watchRestartMarker(ctx, dep, st, logger, func() {
 		select {
 		case restartCh <- struct{}{}:
 		default:
@@ -317,10 +483,11 @@ func fatalf(format string, args ...any) {
 }
 
 // watchRestartMarker waits for the marker written by `dockroll upgrade` when
-// deployments were still running. It stops accepting new deployments (draining)
-// and triggers shutdown once the active ones finish, so systemd starts the new
-// binaries. The marker is removed by RemoveStalePrev when the new process boots.
-func watchRestartMarker(ctx context.Context, dep *deployer.Deployer, log *slog.Logger, trigger func()) {
+// work was still running. It stops accepting new deployments and uploads
+// (draining) and triggers shutdown once active deployments and queued/running
+// tasks have all finished, so systemd starts the new binaries. The marker is
+// removed by RemoveStalePrev when the new process boots.
+func watchRestartMarker(ctx context.Context, dep *deployer.Deployer, st *store.Store, log *slog.Logger, trigger func()) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	notified := false
@@ -333,13 +500,16 @@ func watchRestartMarker(ctx context.Context, dep *deployer.Deployer, log *slog.L
 		if !upgrader.RestartPending(upgrader.DefaultBinaryPath) {
 			continue
 		}
-		if dep.DrainIfIdle() {
-			log.Info("restart marker found and no deployment is active; shutting down for upgrade")
+		idle := dep.DrainIfIdle()
+		tasks, terr := st.ActiveTaskCount()
+		if idle && terr == nil && tasks == 0 {
+			log.Info("restart marker found and no work is active; shutting down for upgrade")
 			trigger()
 			return
 		}
 		if !notified {
-			log.Info("restart marker found; waiting for active deployments to finish before shutting down")
+			log.Info("restart marker found; waiting for active deployments and tasks to finish before shutting down",
+				"deployments_active", !idle, "tasks", tasks)
 			notified = true
 		}
 	}

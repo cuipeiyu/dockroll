@@ -38,20 +38,18 @@ type Defaults struct {
 }
 
 type Nginx struct {
-	Mode            string `yaml:"mode"` // auto | host | docker | managed
+	Mode            string `yaml:"mode"` // auto | host | managed
 	Container       string `yaml:"container"`
 	Network         string `yaml:"network"`
-	UpstreamDir     string `yaml:"upstream_dir"`
 	ReloadCommand   string `yaml:"reload_command"`
 	ValidateCommand string `yaml:"validate_command"`
-	// Managed mode: container image, host directories mounted into the managed
-	// nginx container, and published ports.
-	Image        string `yaml:"image"`
-	SitesDir     string `yaml:"sites_dir"`
-	SecretsDir   string `yaml:"secrets_dir"`
-	BootstrapDir string `yaml:"bootstrap_dir"`
-	HTTPPort     int    `yaml:"http_port"`
-	HTTPSPort    int    `yaml:"https_port"`
+	// RootDir holds one working directory per pushed nginx config id; the
+	// active directory is bind-mounted at /etc/nginx in managed mode.
+	RootDir    string `yaml:"root_dir"`
+	Image      string `yaml:"image"`
+	SecretsDir string `yaml:"secrets_dir"`
+	HTTPPort   int    `yaml:"http_port"`
+	HTTPSPort  int    `yaml:"https_port"`
 }
 
 type Service struct {
@@ -99,14 +97,12 @@ func defaults() *Config {
 			Keepalive:     16,
 		},
 		Nginx: Nginx{
-			Mode:         "auto",
-			UpstreamDir:  "/etc/nginx/upstreams",
-			Image:        "nginx:stable-alpine",
-			SitesDir:     "/var/lib/dockroll/sites",
-			SecretsDir:   "/var/lib/dockroll/secrets",
-			BootstrapDir: "/var/lib/dockroll/nginx/bootstrap",
-			HTTPPort:     80,
-			HTTPSPort:    443,
+			Mode:       "auto",
+			Image:      "nginx:stable-alpine",
+			RootDir:    "/var/lib/dockroll/nginx",
+			SecretsDir: "/var/lib/dockroll/secrets",
+			HTTPPort:   80,
+			HTTPSPort:  443,
 		},
 	}
 }
@@ -197,20 +193,14 @@ func (c *Config) normalize() {
 	if c.Nginx.Mode == "" {
 		c.Nginx.Mode = def.Nginx.Mode
 	}
-	if strings.TrimSpace(c.Nginx.UpstreamDir) == "" {
-		c.Nginx.UpstreamDir = def.Nginx.UpstreamDir
+	if strings.TrimSpace(c.Nginx.RootDir) == "" {
+		c.Nginx.RootDir = def.Nginx.RootDir
 	}
 	if strings.TrimSpace(c.Nginx.Image) == "" {
 		c.Nginx.Image = def.Nginx.Image
 	}
-	if strings.TrimSpace(c.Nginx.SitesDir) == "" {
-		c.Nginx.SitesDir = def.Nginx.SitesDir
-	}
 	if strings.TrimSpace(c.Nginx.SecretsDir) == "" {
 		c.Nginx.SecretsDir = def.Nginx.SecretsDir
-	}
-	if strings.TrimSpace(c.Nginx.BootstrapDir) == "" {
-		c.Nginx.BootstrapDir = def.Nginx.BootstrapDir
 	}
 	if c.Nginx.HTTPPort <= 0 {
 		c.Nginx.HTTPPort = def.Nginx.HTTPPort
@@ -307,6 +297,11 @@ func (c *Config) ValidateServer() error {
 	}
 	if !c.ListenIsLoopback() {
 		return fmt.Errorf("listen %s must be a loopback address; the TCP API has no authentication, use --host user@host over SSH for remote access", c.Listen)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Nginx.Mode)) {
+	case "", "auto", "host", "managed":
+	default:
+		return fmt.Errorf("nginx.mode %q is not supported (want auto, host or managed; external nginx containers are not managed by dockroll)", c.Nginx.Mode)
 	}
 	return nil
 }

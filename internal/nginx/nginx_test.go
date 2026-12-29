@@ -2,6 +2,7 @@ package nginx
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -90,23 +91,99 @@ func TestWriteUpstreamCreateThenMinimalEdit(t *testing.T) {
 	}
 }
 
-func TestWriteUpstreamRefusesForeignFile(t *testing.T) {
+func TestWriteUpstreamAppendsMissingUpstreamBlock(t *testing.T) {
 	m := &Manager{upstreamDir: t.TempDir()}
 	path := m.UpstreamPath("api")
 	user := "upstream something_else {\n    server 127.0.0.1:1234;\n}\n"
 	if err := os.WriteFile(path, []byte(user), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, err := m.WriteUpstream("api", m.RenderUpstream("api", servers("127.0.0.1:30001"), 16))
-	if err == nil {
-		t.Fatal("expected error for file without markers")
-	}
-	if !strings.Contains(err.Error(), "no dockroll markers") {
-		t.Fatalf("unexpected error: %v", err)
+	_, existed, changed, err := m.WriteUpstream("api", m.RenderUpstream("api", servers("127.0.0.1:30001"), 16))
+	if err != nil || !existed || !changed {
+		t.Fatalf("write: existed=%v changed=%v err=%v", existed, changed, err)
 	}
 	got, _ := os.ReadFile(path)
-	if string(got) != user {
-		t.Fatalf("file must be left untouched, got:\n%s", got)
+	s := string(got)
+	if !strings.HasPrefix(s, user) {
+		t.Fatalf("existing content was not preserved verbatim:\n%s", s)
+	}
+	if !strings.Contains(s, "upstream dockroll_api {") || !strings.Contains(s, "server 127.0.0.1:30001") {
+		t.Fatalf("missing generated upstream block:\n%s", s)
+	}
+	if !strings.Contains(s, "# dockroll:begin servers dockroll_api") {
+		t.Fatalf("missing generated markers:\n%s", s)
+	}
+}
+
+func TestWriteUpstreamInsertsMarkersIntoExistingBlock(t *testing.T) {
+	m := &Manager{upstreamDir: t.TempDir()}
+	path := m.UpstreamPath("api")
+	user := "upstream dockroll_api {\n    keepalive 32;\n}\n"
+	if err := os.WriteFile(path, []byte(user), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := m.WriteUpstream("api", m.RenderUpstream("api", servers("127.0.0.1:30001"), 16)); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(path)
+	s := string(got)
+	if !strings.Contains(s, "keepalive 32;") {
+		t.Fatalf("user directive outside markers lost:\n%s", s)
+	}
+	if !strings.Contains(s, "server 127.0.0.1:30001") || !strings.Contains(s, "dockroll:begin servers dockroll_api") {
+		t.Fatalf("servers/markers missing:\n%s", s)
+	}
+}
+
+func TestApplySeedKeepsOuterContentAndFillsServers(t *testing.T) {
+	seed := []byte("# seed header\nupstream dockroll_client_server {\n" +
+		"    # dockroll:begin servers dockroll_client_server\n" +
+		"    server 1.2.3.4:1 weight=5;\n" +
+		"    # dockroll:end servers dockroll_client_server\n" +
+		"    server 127.0.0.1:9999 backup;\n    keepalive 32;\n}\n")
+	out, err := ApplySeed("client-server", seed, servers("10.0.0.5:80"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(out)
+	if !strings.Contains(s, "# seed header") || !strings.Contains(s, "server 127.0.0.1:9999 backup;") || !strings.Contains(s, "keepalive 32;") {
+		t.Fatalf("seed outer content lost:\n%s", s)
+	}
+	if strings.Contains(s, "1.2.3.4") || !strings.Contains(s, "server 10.0.0.5:80") {
+		t.Fatalf("marker body must be replaced by real servers:\n%s", s)
+	}
+}
+
+func TestApplySeedCreatesMissingStructure(t *testing.T) {
+	out, err := ApplySeed("api", []byte("# only comment\n"), []Server{{Addr: "127.0.0.1:81", MaxFails: 2, FailTimeout: 10}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(out)
+	for _, want := range []string{"# only comment", "upstream dockroll_api {", "# dockroll:begin servers dockroll_api", "server 127.0.0.1:81", "# dockroll:end servers dockroll_api"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("missing %q:\n%s", want, s)
+		}
+	}
+	if _, err := ApplySeed("api", []byte("upstream dockroll_api {\n # dockroll:begin servers dockroll_api\n}\n"), nil); err == nil {
+		t.Fatal("expected malformed marker error")
+	}
+}
+
+func TestApplySeedRejectsDuplicateBlocks(t *testing.T) {
+	seed := "upstream dockroll_api {\n}\nupstream dockroll_api {\n}\n"
+	if _, err := ApplySeed("api", []byte(seed), nil); err == nil || !strings.Contains(err.Error(), "multiple upstream blocks") {
+		t.Fatalf("expected multiple block error, got %v", err)
+	}
+}
+
+func TestApplySeedCompactEmptyBlock(t *testing.T) {
+	out, err := ApplySeed("api", []byte("upstream dockroll_api {}\n"), []Server{{Addr: "127.0.0.1:81"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "server 127.0.0.1:81") || !strings.Contains(string(out), "dockroll:end servers dockroll_api") {
+		t.Fatalf("compact block not normalized:\n%s", out)
 	}
 }
 
@@ -142,5 +219,96 @@ func TestWriteUpstreamMalformedMarkers(t *testing.T) {
 	got, _ := os.ReadFile(path)
 	if string(got) != bad {
 		t.Fatal("malformed file must stay untouched")
+	}
+}
+
+func TestRenderServerLinesEmptyUsesDisabledPlaceholder(t *testing.T) {
+	out := string(RenderServerLines(nil))
+	if !strings.Contains(out, "127.0.0.1:1 down;") {
+		t.Fatalf("empty server set must render a disabled placeholder, got %q", out)
+	}
+	full := string(RenderUpstreamFile("api", nil, 16))
+	if !strings.Contains(full, "127.0.0.1:1 down;") || !strings.Contains(full, "keepalive 16;") {
+		t.Fatalf("empty upstream file = %q", full)
+	}
+}
+
+func TestWriteUpstreamMirrorsToSecondDir(t *testing.T) {
+	dir := t.TempDir()
+	m := &Manager{upstreamDir: filepath.Join(dir, "live"), container: "nginx"}
+	mirror := filepath.Join(dir, "active")
+	m.SetUpstreamMirrorDirFunc(func() string { return mirror })
+	servers := []Server{{Addr: "127.0.0.1:30001", MaxFails: 2, FailTimeout: 10}}
+	if _, _, changed, err := m.WriteUpstream("api", m.RenderUpstream("api", servers, 16)); err != nil || !changed {
+		t.Fatalf("write: changed=%v err=%v", changed, err)
+	}
+	live, err := os.ReadFile(filepath.Join(dir, "live", "api.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirrored, err := os.ReadFile(filepath.Join(mirror, "api.conf"))
+	if err != nil {
+		t.Fatalf("mirror file missing: %v", err)
+	}
+	if string(live) != string(mirrored) {
+		t.Fatalf("mirror differs:\nlive=%q\nmirror=%q", live, mirrored)
+	}
+	// A second write with new servers updates both copies.
+	servers[0].Addr = "127.0.0.1:30002"
+	if _, _, changed, err := m.WriteUpstream("api", m.RenderUpstream("api", servers, 16)); err != nil || !changed {
+		t.Fatalf("rewrite: changed=%v err=%v", changed, err)
+	}
+	mirrored, _ = os.ReadFile(filepath.Join(mirror, "api.conf"))
+	if !strings.Contains(string(mirrored), "127.0.0.1:30002") {
+		t.Fatalf("mirror not updated: %q", mirrored)
+	}
+}
+
+func TestRestoreUpstreamUpdatesMirror(t *testing.T) {
+	tmp := t.TempDir()
+	upDir := filepath.Join(tmp, "upstreams")
+	mirrorDir := filepath.Join(tmp, "active", "upstreams")
+	m := &Manager{upstreamDir: upDir, mirrorDirFn: func() string { return mirrorDir }}
+	path := filepath.Join(upDir, "api.conf")
+	if err := os.MkdirAll(upDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := []byte("old\n")
+	if err := os.WriteFile(path, old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	newContent := RenderUpstreamFile("api", []Server{{Addr: "127.0.0.1:1", MaxFails: 1, FailTimeout: 1}}, 0)
+	prev, existed, changed, err := m.WriteUpstream("api", newContent)
+	if err != nil || !existed || !changed {
+		t.Fatalf("write: existed=%v changed=%v err=%v", existed, changed, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(mirrorDir, "api.conf")); err != nil || len(b) == 0 {
+		t.Fatalf("mirror not written: %q err=%v", b, err)
+	}
+	if err := m.RestoreUpstream("api", prev, existed); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != string(old) {
+		t.Fatalf("restored = %q err=%v", got, err)
+	}
+	gotMirror, err := os.ReadFile(filepath.Join(mirrorDir, "api.conf"))
+	if err != nil || string(gotMirror) != string(old) {
+		t.Fatalf("mirror after restore = %q err=%v", gotMirror, err)
+	}
+	// Restoring a file that did not exist removes both copies.
+	other := RenderUpstreamFile("other", nil, 0)
+	prev, existed, _, err = m.WriteUpstream("other", other)
+	if err != nil || existed {
+		t.Fatalf("write new: existed=%v err=%v", existed, err)
+	}
+	if err := m.RestoreUpstream("other", prev, existed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(upDir, "other.conf")); !os.IsNotExist(err) {
+		t.Fatalf("upstream should be removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(mirrorDir, "other.conf")); !os.IsNotExist(err) {
+		t.Fatalf("mirror should be removed: %v", err)
 	}
 }

@@ -23,11 +23,13 @@ CI 与运维机只通过 SSH relay 调用 CLI，本机 CLI 走控制 socket。`d
 
 ## 工作流程
 
-一次部署请求按 `x-dockroll.strategy` 选择策略执行（默认 `singleton`）：
+部署与 nginx 配置共用同一套上传包机制：`dockroll deploy add <文件...>` 暂存 compose 文件及其引用的额外文件（`.env`、bind mount 源等），`dockroll deploy push <service> --image <ref>` 上传校验、入队任务并触发部署。上传目录会成为服务在宿主机上的项目目录（`/var/lib/dockroll/uploads/<id>`），compose 中的相对路径按此解析；部署成功后会清理更早的上传包。
+
+部署任务按 `x-dockroll.strategy` 选择策略执行（默认 `singleton`）：
 
 - **所有策略共用**：校验 compose（按服务落盘），拉取主服务镜像；镜像 ID 与 compose 哈希都未变则跳过；然后渲染 compose。
 - **`singleton`（默认）**：固定单一 slot/项目（`dockroll_<name>_singleton`）；`docker compose up -d --remove-orphans` 原地替换容器；轮询新主容器健康端点直到 2xx；写入单 server 的 nginx upstream，更新服务记录并清理旧镜像。旧容器先停、新容器后起，健康检查通过前有短暂空窗；失败时恢复上一份渲染的 compose，并把 upstream 刷新到实际容器。
-- **`bluegreen`**（`x-dockroll.strategy: bluegreen`）：分配新 slot（`port_pool` 空闲端口或短随机 id），启动并等待健康检查，把新 slot 加入 upstream（`weight_new` 对 `weight_old`），观察期内（`canary_seconds`）复查，不健康则销毁新 slot 并恢复旧 upstream；随后只保留新 slot、重载，销毁旧 slot 并清理旧镜像。`canary_seconds: 0` 时完全跳过加权阶段：upstream 从仅旧 slot 直接切到仅新 slot。
+- **`bluegreen`**（`x-dockroll.strategy: bluegreen`）：分配新 slot（`port_pool` 空闲端口或短随机 id），启动并等待健康检查，把新 slot 加入 upstream（`weight_new` 对 `weight_old`），观察期内（`canary_seconds`）复查，不健康则销毁新 slot 并恢复旧 upstream；随后只保留新 slot、重载，销毁旧 slot 并清理旧镜像。`canary_seconds: 0` 时完全跳过加权阶段：upstream 从仅旧 slot 直接切到仅新 slot。加权 upstream 写入后，观察期转入后台运行并释放串行任务队列，不阻塞其他服务的部署与 nginx 配置推送；`--wait` 仍会跟随部署直到最终结果。
 
 > 长连接（WebSocket、SSE）：重载不断开已有连接，权重只影响新连接。旧连接在停止时由应用自行优雅关闭（如发 WebSocket close 帧）让客户端重连到新 slot；`stop_timeout` 是硬上限。
 
@@ -76,63 +78,39 @@ sudo ./install.sh --local ./dist/dockroll-linux-amd64
    ```
 
 
-### 站点配置发布
+### nginx 配置包（add / push）
 
-nginx 业务配置（`server` / `location`）由 dockroll 按站点 release 版本化，不再手改文件：
+nginx 配置以完整 `/etc/nginx` 树的形式推送，由本地上传包组装；守护进程不会修改包内原始内容：
 
-```
-<nginx.sites_dir>/<site>/
-  releases/<id>/conf/*.conf      # http{} 上下文配置
-  releases/<id>/static/**        # 可选静态文件
-  releases/<id>/manifest.json
-  current -> releases/<id>
-  .previous                      # 回滚用的上一版 id
+```text
+<tmpdir>/dockroll-bundle-<uid>/   # 0700，文件 0600：add 暂存的文件（文件按 basename，目录保留自身目录名与内部结构）
+<tmpdir>/bundle-meta-<uid>        # 0600：id、kind、文件清单、大小、sha256
 ```
 
-`dockroll nginx push <site> <dir>` 把 `<dir>` 打包（只接受 `conf/` 与 `static/`，拒绝符号链接与路径逃逸）以 tar 流上传；守护进程在全局 nginx 锁下：
+1. `dockroll nginx add <文件或目录>...` 只在本地按 basename 入包并更新临时目录下的 `bundle-meta-<uid>`；
+2. `dockroll nginx push` 先发 `bundle-meta` 前置请求，宿主机创建 `/var/lib/dockroll/uploads/<id>/`（只存原始内容），再接收 gzip tar 包并按 meta 逐文件校验路径/大小/sha256；校验通过即返回（配置标记为待生效并进入异步任务队列，与 deploy 共用单线程 FIFO 串行队列）；
+3. worker 组装 `/var/lib/dockroll/nginx/<id>/`：原样复制包内树（顶层 `upstreams/` 种子除外），缺失时注入内置默认 `nginx.conf`（include `conf.d/*.conf` 与 `/etc/nginx/upstreams/*.conf`）和 `mime.types`，再按实时部署状态生成 `upstreams/*.conf`（有种子服务以种子 marker 外内容为准、marker 内填实时 servers；被配置引用但未部署的 `dockroll_*` 生成禁用占位 server（`server 127.0.0.1:1 down;`））；
+4. 用一次性容器对新目录做 `nginx -t` 预校验，失败删除新目录、线上不动；
+5. 切换：`managed` 模式按新挂载 `/var/lib/dockroll/nginx/<id>:/etc/nginx:ro` 重建容器并等待运行；`host` 模式先把新树同步覆盖 `/etc/nginx`（同步前快照原 `/etc/nginx` 供回滚）再重载宿主 nginx；随后执行可选 `--check` 探测，失败切回旧配置；成功后删除旧工作目录与上传目录。不保留历史版本，无 rollback。
 
-- 把候选存成内容寻址的 release（内容相同直接 no-op）
-- 把 `current` 指向候选，执行 `nginx -t`，仅当 conf 有变化才 reload
-- 可选 `--check <url>` 探测（期望 2xx）
-- 提交并保留最多 3 版
-
-任一步失败都会还原软链并重载旧配置；`nginx rollback <site>` 切回上一版。纯静态变化只切软链、不 reload。
-
-让 nginx 引入站点根目录（managed 模式已自动写好）：
-
-```nginx
-include /etc/nginx/upstreams/*.conf;
-include /etc/nginx/dockroll/sites/*/current/conf/*.conf;
-```
-
-release 路径随 nginx 形态不同：`managed` 容器里站点根目录是 `/etc/nginx/dockroll/sites`；裸机或外部 nginx 使用宿主路径 `<nginx.sites_dir>/<site>/current/...`（外部容器需按相同路径挂载）。
-
-secret（TLS 私钥、htpasswd 等）走 `dockroll nginx secret put <name>` 从 stdin 读取，以 0600 写入 `nginx.secrets_dir`（managed 模式只读挂载），不进日志，也不随 release 回滚。轮换后执行 `dockroll nginx reload`。
+未自带 `nginx.conf` 时默认配置遵循标准 `conf.d/*.conf` 约定（顶层散落 `*.conf` 会明确报错）；自带 `nginx.conf` 则布局完全自定义。`secrets/` 为保留名，不允许进包。
 
 ### 托管 nginx
 
-`nginx.mode: managed` 时 dockroll 用独立 compose 项目管理入口 nginx（项目 `dockroll-nginx`，网络 `dockroll`，端口 80/443），与部署策略无关：
+`nginx.mode: managed` 下 dockroll 自己运行入口 nginx（compose 项目 `dockroll-nginx`，网络 `dockroll`，端口 80/443）：
 
-- 启动时创建宿主目录、写入稳定的 `00-dockroll.conf` include（`upstreams/*.conf` + `sites/*/current/conf/*.conf`），并对该容器执行 `docker compose up -d`
-- 应用 slot 加入 `dockroll` 网络，upstream 写容器 IP，不再需要宿主机端口池
-- sites 根目录、`static/`、`secrets/` 都被挂载，发布站点只是切软链 + reload
-- nginx 自身镜像升级通过配置完成：改 `nginx.image` 后重启 dockroll，启动时会重写 compose 并原地重建容器（80/443 不能共存，有几秒端口空窗）
+- 活动工作目录 `<nginx.root_dir>/<id>` 以只读挂到 `/etc/nginx`，`<nginx.secrets_dir>` 只读挂到 `/etc/nginx-secrets`；docker bind mount 在容器创建时固定，因此切换配置会重建容器（80/443 无法共享，有短暂断流）；
+- 服务部署只改写 `<active_dir>/upstreams/<service>.conf` 并 `docker exec nginx -s reload`，不重启容器、零停机；
+- 应用容器加入 `dockroll` 网络，按容器 IP 访问，无需宿主端口池；
+- `dockroll nginx secret put <name>` 写入 0600 文件到 `nginx.secrets_dir`，不进日志、不进上传包、不随配置切换变化。
+
+### 宿主 nginx（host 模式）
+
+`nginx.mode: host` 驱动裸机 nginx：一次 push 会用新配置树覆盖 `/etc/nginx`（覆盖前把原配置快照到 `nginx.root_dir`，校验、重载或 `--check` 失败时还原），再经 `reload_command` / `systemctl reload nginx` / `nginx -s reload` 重载。部署只写 `/etc/nginx/upstreams/<service>.conf` 并重载，不创建容器。宿主有 nginx 且含 `conf.d` 时，安装脚本会写入 `include /etc/nginx/upstreams/*.conf;`。
 
 ### upstream 文件归属
 
-每个服务一份 `<upstream_dir>/<service>.conf`。dockroll 只管两条标记之间的 `server` 行，其余内容逐字节保留：
-
-```nginx
-upstream dockroll_api {
-    # dockroll:begin servers dockroll_api
-    server 127.0.0.1:30001 weight=9 max_fails=2 fail_timeout=10s;
-    server 127.0.0.1:30002 weight=1 max_fails=2 fail_timeout=10s;
-    # dockroll:end servers dockroll_api
-    keepalive 16;
-}
-```
-
-新文件会一次性创建带标记的 `upstream` 骨架；已有文件但没有标记时部署报错、文件不动；标记外自己加的 `server` 行不会被改写或删除。
+每次配置 push 时，新工作目录中的 `upstreams/<service>.conf` 按实时部署状态重新生成。包里提供种子 `upstreams/<service>.conf` 时，marker 之外内容以种子为准、marker 之间填实时 servers；未提供种子的服务生成标准文件。部署时 dockroll 只替换 marker 之间的 server 行，其余逐字节保留；缺 upstream 块/marker 自动补齐（残缺 marker 报错）。
 
 ## CLI
 
@@ -142,7 +120,8 @@ upstream dockroll_api {
 # 目标机 ~dockroll/.ssh/authorized_keys 中加一行
 # command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@host
 
-dockroll deploy api --image ghcr.io/me/api:$SHA --host dockroll@prod --wait
+dockroll deploy add ./docker-compose.yml
+dockroll deploy push api --image ghcr.io/me/api:$SHA --host dockroll@prod --wait
 dockroll services --host ops@prod   # 外部管理 CLI 走 SSH
 ```
 
@@ -150,10 +129,13 @@ dockroll services --host ops@prod   # 外部管理 CLI 走 SSH
 
 每台目标机、每个 CI 工程配置一次：
 
-1. 生成专用部署 key，把公钥加上 forced command 写进目标机 `/home/dockroll/.ssh/authorized_keys`：
+1. 在目标机创建 `dockroll` 的 `.ssh` 目录（安装脚本只创建用户，不建家目录），生成专用部署 key，把公钥加上 forced command 写进 `/home/dockroll/.ssh/authorized_keys`：
    ```bash
+   # 目标机上
+   sudo install -d -m 700 -o dockroll -g dockroll /home/dockroll/.ssh
+   # CI 或运维机上
    ssh-keygen -t ed25519 -N '' -C ci@dockroll -f ci_deploy
-   # authorized_keys 行：
+   # 追加到目标机 /home/dockroll/.ssh/authorized_keys：
    # command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@dockroll
    ```
 2. 把私钥和目标地址放进 CI secrets，例如 `DOCKROLL_SSH_KEY`（私钥全文）与 `DOCKROLL_HOST=dockroll@prod`。
@@ -162,14 +144,16 @@ dockroll services --host ops@prod   # 外部管理 CLI 走 SSH
    install -d -m 700 ~/.ssh
    printf '%s\n' "$DOCKROLL_SSH_KEY" > ~/.ssh/id_ed25519
    chmod 600 ~/.ssh/id_ed25519
-   ./dockroll deploy api --image ghcr.io/me/api:$SHA --host "$DOCKROLL_HOST" --wait
+   ./dockroll deploy add ./docker-compose.yml
+   ./dockroll deploy push api --image ghcr.io/me/api:$SHA --host "$DOCKROLL_HOST" --wait
    ```
 
 `known_hosts` 不用预置（`StrictHostKeyChecking=accept-new` 首次连接自动记录）。私钥不能带 passphrase（CLI 用 `BatchMode=yes` 调 `ssh`），要带就先用 `ssh-agent` 加载。目标机可接受任意多把 key（每行一把）：CI 与运维机可以共用一把，也可以分开。
 
 ```bash
-# 首次部署：传 compose 文件（--compose - 从 stdin 读）；后续部署只需 --image
-dockroll deploy api --image ghcr.io/me/api:1.2.3 --compose ./docker-compose.yml --workdir /srv/api --wait
+# 暂存 compose（以及它引用的额外文件，如 .env），再部署：
+dockroll deploy add ./docker-compose.yml ./.env
+dockroll deploy push api --image ghcr.io/me/api:1.2.3 --wait
 
 dockroll services                 # 服务表格
 dockroll status api               # 单个服务的全部生效字段
@@ -177,18 +161,18 @@ dockroll job <job_id>             # 部署进度
 dockroll logs api                 # 当前 slot 的 deploy.log 最后 50 行
 dockroll logs api --full -n 200   # 完整操作日志（dockroll.log）
 dockroll logs api -f              # 跟随
-dockroll nginx push api ./nginx/api --check https://api.example.com/   # 发布一版站点配置
-dockroll nginx status             # 查看各站点当前/上一版
-dockroll nginx rollback api       # 切回上一版
+dockroll nginx add ./nginx/conf.d ./nginx/static ./nginx/upstreams  # 本地暂存配置包
+dockroll nginx push --check https://api.example.com/ --wait        # 上传校验并入队异步生效
+dockroll nginx status             # 当前生效 id 与最近任务
 dockroll nginx reload             # 在全局锁下校验（nginx -t）并重载 nginx
 dockroll nginx secret put tls/api.key --host ops@prod < api.key   # 仅 stdin 输入，0600，不记日志
 dockroll upgrade                  # 用最新 release 替换两个二进制
 dockroll version
 ```
 
-- `--json`（`deploy` / `services` / `status` / `job`）输出原始 API 响应；`--wait` 跟随到部署结束、逐步打印 step，失败或超过 `--wait-timeout`（默认 15m）退出码为 1
+- `--json`（`deploy push` / `nginx push` / `services` / `status` / `job`）输出原始 API 响应；`--wait` 跟随任务与部署 job（含后台观察期），逐步打印 step，失败或超过 `--wait-timeout`（默认 15m）退出码为 1
 - `logs` 读宿主机本地磁盘上的 slot 目录，需在宿主机执行（带 `--host` 会被直接拒绝）
-- `upgrade`（需要 root）校验 `SHA256SUMS` 后原子替换两个二进制，不留上一版副本。有部署进行中：写入空的 `dockroll.prev` 标记，守护进程拒绝新部署（`503`）、等活跃任务结束后退出，systemd 用新二进制拉起并删除标记。空闲：终端询问是否 `systemctl restart dockroll`；每次启动都会清理残留标记
+- `upgrade`（需要 root）校验 `SHA256SUMS` 后原子替换两个二进制，不留上一版副本。有任务进行中：写入空的 `dockroll.prev` 标记，守护进程拒绝新部署/上传（`503`）、等队列任务与活跃部署（含观察期）全部结束后退出，systemd 用新二进制拉起并删除标记。空闲：终端询问是否 `systemctl restart dockroll`；每次启动都会清理残留标记
 - `dockroll serve [flags]` / `dockroll agent ...` 派发到 `dockroll-agent`（`DOCKROLL_AGENT` 可改路径）；旧的 `dockroll --config ...` 仍会启动 agent
 
 ## compose 约定
@@ -213,7 +197,7 @@ dockroll version
     # weight_old: 1          # 仅 bluegreen
   ```
 
-- 项目名：singleton 为 `dockroll_<name>_singleton`，bluegreen 为 `dockroll_<name>_<slot>`；相对路径按 `workdir`（或缺省时的落盘目录）解析。未显式 `name:` 的命名卷在 singleton 下固定不变，在 bluegreen 下按 slot 各自独立——需要持久化的卷请写 `name:`/external，有状态服务不要放进被管理的 compose
+- 项目名：singleton 为 `dockroll_<name>_singleton`，bluegreen 为 `dockroll_<name>_<slot>`；相对路径按上传的部署包目录（`/var/lib/dockroll/uploads/<id>`，含 compose 与 `deploy add` 添加的额外文件）解析。未显式 `name:` 的命名卷在 singleton 下固定不变，在 bluegreen 下按 slot 各自独立——需要持久化的卷请写 `name:`/external，有状态服务不要放进被管理的 compose
 - 你自己的 compose 文件不会被修改，其他项目照旧可以自己跑 `docker compose`
 
 ## slot 目录与日志
@@ -243,15 +227,12 @@ dockroll version
 | `db_path` | `/var/lib/dockroll/dockroll.db` | SQLite 文件；其所在目录同时存放 `compose/` 与 `slots/` |
 | `docker_host` | `unix:///var/run/docker.sock` | 也可用 `DOCKER_HOST` 环境变量 |
 | `port_pool` | `30000-50000` | 宿主机端口池（仅 host 端口方案）；每次部署随机取空闲端口 |
-| `nginx.mode` | `auto` | `auto` 自动探测；或强制 `host` / `docker` / `managed` |
+| `nginx.mode` | `auto` | `auto`（有宿主 nginx 用 host，否则报错并提示）；或强制 `host` / `managed` |
 | `nginx.image` | `nginx:stable-alpine` | `mode: managed` 使用的镜像；修改后重启 dockroll 生效 |
-| `nginx.sites_dir` | `/var/lib/dockroll/sites` | 站点 release 宿主目录（`<site>/releases/<id>/` + `current` 软链）；managed 模式挂到 `/etc/nginx/dockroll/sites` |
-| `nginx.secrets_dir` | `/var/lib/dockroll/secrets` | 通过 API 写入的 secret 目录（0600）；managed 模式只读挂到 `/etc/nginx/dockroll/secrets` |
-| `nginx.bootstrap_dir` | `/var/lib/dockroll/nginx/bootstrap` | 托管容器稳定 `00-dockroll.conf` 的宿主目录（挂到 `/etc/nginx/conf.d`） |
+| `nginx.root_dir` | `/var/lib/dockroll/nginx` | 推送的 nginx 配置树工作目录（`<root_dir>/<id>`）；managed 模式把当前生效目录挂到 `/etc/nginx` |
+| `nginx.secrets_dir` | `/var/lib/dockroll/secrets` | 通过 API 写入的 secret 目录（0600）；managed 模式只读挂到 `/etc/nginx-secrets` |
 | `nginx.http_port` / `https_port` | `80` / `443` | 托管 nginx 对外发布的端口 |
-| `nginx.container` | 空 | 多个 nginx 容器时指定名称 |
-| `nginx.network` | 空 | nginx 容器多个网络时指定 |
-| `nginx.upstream_dir` | `/etc/nginx/upstreams` | upstream 目录，需被 nginx include |
+| `nginx.container` / `nginx.network` | 空 | 托管容器名 / 网络的覆盖项 |
 | `defaults.health_path` | `/healthz` | 健康检查路径 |
 | `defaults.container_port` | `0` | compose 无法推断目标端口时的兜底 |
 | `defaults.canary_seconds` | `120` | 观察期（0 跳过加权阶段，直接切换） |
@@ -265,14 +246,14 @@ dockroll version
 
 ## 自动探测
 
-`nginx.mode: auto` 时，找运行中的 nginx 容器（镜像名含 `nginx`，或 `nginx.container` 指定），或宿主活的 nginx 进程 / systemd 单元；有歧义或都没有则启动失败。如果应用容器本身也基于 nginx 镜像，自动探测会出现多个候选——请显式设置 `nginx.container`（和/或 `nginx.mode`）。docker 模式下每次校验/重载都会重新解析容器，容器重建后无需重启 dockroll。
+`nginx.mode: auto` 时，有活的宿主 nginx 进程 / systemd 单元就用 host；没有则拒绝启动并提示改用 `nginx.mode: managed`。外部 nginx 容器不被接管。managed 模式下每次校验/重载都会重新解析容器，容器重建后无需重启 dockroll。
 
 | nginx 形态 | upstream 地址 | 新 slot |
 |---|---|---|
-| 宿主进程 / host 网络容器 | `127.0.0.1:<port_pool 中的端口>` | 主服务发布到 `127.0.0.1:<port>` |
-| bridge / 自定义网络容器 | `<容器IP>:<容器端口>` | 主服务加入同一网络，不发布宿主端口 |
+| 宿主 nginx 进程（`mode: host`） | `127.0.0.1:<port_pool 中的端口>` | 主服务发布到 `127.0.0.1:<port>` |
+| 托管 nginx 容器（`mode: managed`） | `<容器IP>:<容器端口>` | 主服务加入 `dockroll` 网络，不发布宿主端口 |
 
-host 模式重载先试 `systemctl reload nginx`，退回 `nginx -s reload`；可用 `nginx.reload_command` / `nginx.validate_command` 覆盖。
+host 模式重载先试 `systemctl reload nginx`，退回 `nginx -s reload`；可用 `nginx.reload_command` / `nginx.validate_command` 覆盖。`nginx secret put` 写入的 secret 在宿主机上的 `nginx.secrets_dir` 目录（默认 `/var/lib/dockroll/secrets`），host 配置需直接引用该路径；`/etc/nginx-secrets` 只存在于 managed 容器和校验容器内。
 
 ## 从源码构建与发布
 

@@ -70,7 +70,12 @@ type Deployer struct {
 
 	activeMu sync.Mutex
 	active   int  // deployments queued or running
-	draining bool // reject new deployments (upgrade restart pending)
+	draining bool // API rejects new deployments (upgrade restart pending)
+
+	canaryMu sync.Mutex
+	canaryCh map[string]chan struct{} // closed when a job enters its canary window
+
+	onDeployDone func() // called after a deployment job (including a background canary) ends
 
 	allocMu  sync.Mutex
 	reserved map[int]string
@@ -135,6 +140,11 @@ func New(cfg *config.Config, st *store.Store, dk *docker.Client, ng *nginx.Manag
 	}
 	return d, nil
 }
+
+// SetOnDeployDone registers a callback invoked whenever a deployment job
+// finishes (including a bluegreen canary that continued after the task queue
+// was released). Used to prune bundles that a detached canary no longer needs.
+func (d *Deployer) SetOnDeployDone(fn func()) { d.onDeployDone = fn }
 
 func (d *Deployer) svcLock(name string) *sync.Mutex {
 	v, _ := d.svcLocks.LoadOrStore(name, &sync.Mutex{})
@@ -568,13 +578,14 @@ func (d *Deployer) Deploy(name, image, composeYAML, workdir string) (jobID strin
 	if !mu.TryLock() {
 		return "", true, nil
 	}
+	// Remember the previous project directory so a failed deploy can point the
+	// service record back at what is still running.
+	prevWorkdir := ""
+	if cur, gerr := d.st.GetService(name); gerr == nil && cur != nil {
+		prevWorkdir = cur.Workdir
+	}
 	// Register the job before touching any state so DrainIfIdle cannot miss it.
 	d.activeMu.Lock()
-	if d.draining {
-		d.activeMu.Unlock()
-		mu.Unlock()
-		return "", false, ErrDraining
-	}
 	d.active++
 	d.activeMu.Unlock()
 	releaseActive := func() {
@@ -608,16 +619,24 @@ func (d *Deployer) Deploy(name, image, composeYAML, workdir string) (jobID strin
 		mu.Unlock()
 		return "", false, err
 	}
+	d.registerCanary(jobID)
 	go func() {
 		defer mu.Unlock()
 		defer releaseActive()
-		d.runDeploy(jobID, name, image)
+		defer d.releaseCanary(jobID)
+		defer func() {
+			if fn := d.onDeployDone; fn != nil {
+				fn()
+			}
+		}()
+		d.runDeploy(jobID, name, image, workdir, prevWorkdir)
 	}()
 	return jobID, false, nil
 }
 
-// DrainIfIdle stops accepting new deployments and reports whether none is
-// currently queued or running. Once draining, Deploy returns ErrDraining.
+// DrainIfIdle marks the deployer as draining and reports whether no
+// deployment is currently queued or running. While draining, API handlers
+// reject new work; deployments already queued still run to completion.
 func (d *Deployer) DrainIfIdle() bool {
 	d.activeMu.Lock()
 	defer d.activeMu.Unlock()
@@ -625,16 +644,192 @@ func (d *Deployer) DrainIfIdle() bool {
 	return d.active == 0
 }
 
+// Draining reports whether new deployments should be rejected (upgrade pending).
+func (d *Deployer) Draining() bool {
+	d.activeMu.Lock()
+	defer d.activeMu.Unlock()
+	return d.draining
+}
+
 // ListActiveDeployments returns jobs that are queued or running.
 func (d *Deployer) ListActiveDeployments() ([]store.Deployment, error) {
 	return d.st.ListActiveDeployments()
 }
 
-func (d *Deployer) runDeploy(jobID, name, image string) {
+// LiveServers returns the servers currently routed for a service based on its
+// running primary container, mirroring the reconcile rules (singleton is
+// unweighted, bluegreen uses the configured new weight).
+func (d *Deployer) LiveServers(ctx context.Context, name string) ([]nginx.Server, bool) {
+	svc, err := d.st.GetService(name)
+	if err != nil || svc == nil || svc.CurrentContainer == "" {
+		return nil, false
+	}
+	ref, err := d.inspectRef(ctx, svc.CurrentContainer)
+	if err != nil || !ref.running || !ref.primary || ref.endpoint == "" {
+		return nil, false
+	}
+	weight := d.effWeightNew(svc, nil)
+	if ref.slot == singletonSlot {
+		weight = 0
+	}
+	return []nginx.Server{d.mkServer(ref.endpoint, weight)}, true
+}
+
+// ServiceNames lists services known to the store.
+func (d *Deployer) ServiceNames(ctx context.Context) []string {
+	svcs, err := d.st.ListServices()
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(svcs))
+	for i := range svcs {
+		out = append(out, svcs[i].Name)
+	}
+	return out
+}
+
+// WaitDeployment polls until the deployment job reaches a terminal state and
+// returns status, last step and error message.
+func (d *Deployer) WaitDeployment(ctx context.Context, jobID string) (status, step, errMsg string, err error) {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		dep, gerr := d.st.GetDeployment(jobID)
+		if gerr != nil {
+			return "", "", "", gerr
+		}
+		status, step, errMsg = dep.Status, dep.Step, dep.Error
+		if status == "succeeded" || status == "failed" {
+			return status, step, errMsg, nil
+		}
+		select {
+		case <-ctx.Done():
+			return status, step, errMsg, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func (d *Deployer) registerCanary(jobID string) {
+	d.canaryMu.Lock()
+	defer d.canaryMu.Unlock()
+	if d.canaryCh == nil {
+		d.canaryCh = map[string]chan struct{}{}
+	}
+	d.canaryCh[jobID] = make(chan struct{})
+}
+
+func (d *Deployer) markCanaryStarted(jobID string) {
+	d.canaryMu.Lock()
+	ch := d.canaryCh[jobID]
+	d.canaryMu.Unlock()
+	if ch != nil {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
+}
+
+func (d *Deployer) releaseCanary(jobID string) {
+	d.canaryMu.Lock()
+	delete(d.canaryCh, jobID)
+	d.canaryMu.Unlock()
+}
+
+func (d *Deployer) canaryStartedCh(jobID string) <-chan struct{} {
+	d.canaryMu.Lock()
+	defer d.canaryMu.Unlock()
+	return d.canaryCh[jobID]
+}
+
+// WaitDeploymentDetached waits until the deployment reaches a terminal state
+// or, for bluegreen with a canary window, until the canary routing is in place
+// and the remaining observation runs in the background (detached=true).
+func (d *Deployer) WaitDeploymentDetached(ctx context.Context, jobID string) (status, step, errMsg string, detached bool, err error) {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	ch := d.canaryStartedCh(jobID)
+	for {
+		dep, gerr := d.st.GetDeployment(jobID)
+		if gerr != nil {
+			return "", "", "", false, gerr
+		}
+		status, step, errMsg = dep.Status, dep.Step, dep.Error
+		if status == "succeeded" || status == "failed" {
+			return status, step, errMsg, false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return status, step, errMsg, false, ctx.Err()
+		case <-ch:
+			if d2, e2 := d.st.GetDeployment(jobID); e2 == nil && (d2.Status == "succeeded" || d2.Status == "failed") {
+				return d2.Status, d2.Step, d2.Error, false, nil
+			}
+			return status, step, errMsg, true, nil
+		case <-ticker.C:
+		}
+	}
+}
+
+// workdirDigest hashes the contents of a deploy bundle directory (relative
+// path + content hash per regular file) so that changes to extra files (.env,
+// bind-mount sources) are part of the deploy identity, not just compose+image.
+func workdirDigest(dir string) (string, error) {
+	if dir == "" {
+		return "", nil
+	}
+	var paths []string
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("%s is not a regular file", p)
+		}
+		rel, rerr := filepath.Rel(dir, p)
+		if rerr != nil {
+			return rerr
+		}
+		paths = append(paths, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	sort.Strings(paths)
+	h := sha256.New()
+	for _, rel := range paths {
+		f, oerr := os.Open(filepath.Join(dir, filepath.FromSlash(rel)))
+		if oerr != nil {
+			return "", oerr
+		}
+		fh := sha256.New()
+		_, cerr := io.Copy(fh, f)
+		closeErr := f.Close()
+		if cerr := errors.Join(cerr, closeErr); cerr != nil {
+			return "", cerr
+		}
+		fmt.Fprintf(h, "%d:%s:%x\n", len(rel), rel, fh.Sum(nil))
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8]), nil
+}
+
+func (d *Deployer) runDeploy(jobID, name, image, newWorkdir, prevWorkdir string) {
 	jl := newJobLog()
 	defer jl.close()
 	ctx := withJobLog(context.Background(), jl)
 	log := d.log.With("service", name, "job", jobID)
+
+	// A deploy writes the new bundle as the service workdir before it runs.
+	// Unless the deploy completes, the previous project directory (still used
+	// by the serving container) must remain the recorded workdir.
+	workdirChanged := newWorkdir != "" && newWorkdir != prevWorkdir
+	committed := false
 
 	bound := false
 	defer func() {
@@ -655,11 +850,17 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 		_ = d.st.UpdateDeployment(jobID, "running", step, "")
 	}
 	fail := func(step string, cause error) {
+		if !committed && workdirChanged {
+			if werr := d.st.SetServiceWorkdir(name, prevWorkdir); werr != nil {
+				log.Warn("restore recorded workdir failed", "workdir", prevWorkdir, "err", werr)
+			}
+		}
 		log.Error("deploy failed", "step", step, "err", cause)
 		jl.step("finished: failed at step %q: %v", step, cause)
 		_ = d.st.FinishDeployment(jobID, "failed", step, cause.Error())
 	}
 	succeed := func(step string) {
+		committed = true
 		log.Info("deploy succeeded", "step", step)
 		jl.step("finished: succeeded (%s)", step)
 		_ = d.st.FinishDeployment(jobID, "succeeded", step, "")
@@ -706,6 +907,11 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 	if projectDir == "" {
 		projectDir = filepath.Join(d.dataDir, "compose")
 	}
+	extraDigest, err := workdirDigest(svc.Workdir)
+	if err != nil {
+		fail("read bundle", err)
+		return
+	}
 
 	if parsed.Strategy == "singleton" {
 		slotDir := d.slotDir(name, singletonSlot)
@@ -716,7 +922,7 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 				bound = true
 			}
 		}
-		d.runSingletonDeploy(ctx, jl, log, name, svc, effectiveImage, src, parsed, projectDir, setStep, fail, succeed)
+		d.runSingletonDeploy(ctx, jl, log, name, svc, effectiveImage, src, parsed, projectDir, prevWorkdir, extraDigest, setStep, fail, succeed)
 		return
 	}
 
@@ -754,9 +960,9 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 
 	h := sha256.New()
 	_, _ = h.Write(src)
-	_, _ = h.Write([]byte("\n" + effectiveImage))
+	_, _ = h.Write([]byte("\n" + effectiveImage + "\n" + extraDigest))
 	specHash := hex.EncodeToString(h.Sum(nil)[:8])
-	jl.op("spec hash=%s", specHash)
+	jl.op("spec hash=%s (bundle=%s)", specHash, orPlaceholder(extraDigest, "none"))
 
 	// Locate the currently active primary container.
 	var old *containerRef
@@ -772,8 +978,13 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 		jl.op("no current container recorded")
 	}
 
-	// Idempotent: same image and same compose content already serving.
+	// Idempotent: same image and same compose content already serving. The
+	// new bundle is unused, so restore the recorded workdir (which keeps the
+	// running container's relative files intact) and let it be pruned.
 	if old != nil && old.imageID == img.ID && old.specHash == specHash {
+		if workdirChanged {
+			_ = d.st.SetServiceWorkdir(name, prevWorkdir)
+		}
 		if err := d.st.SetServiceCurrent(name, old.id, effectiveImage, old.hostPort); err == nil {
 			succeed("already up to date")
 		} else {
@@ -951,8 +1162,11 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 	}
 
 	// Canary window: new weight >> old weight while both are in the upstream.
+	// Once routing is in place the serial task queue is released; this job
+	// keeps running in the background until cutover or rollback.
 	if useCanary {
 		canary := time.Duration(canarySeconds) * time.Second
+		d.markCanaryStarted(jobID)
 		setStep("canary")
 		jl.step("canary window started: %s", canary)
 		deadline := time.Now().Add(canary)
@@ -1243,7 +1457,7 @@ const singletonSlot = "singleton"
 // short gap between compose stopping the old container and the new one passing
 // its health check. On failure the previous image is recreated and the service
 // record plus upstream are refreshed to match what is actually running.
-func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog.Logger, name string, svc *store.Service, image string, src []byte, parsed *compose.Parsed, projectDir string, setStep func(string), fail func(string, error), succeed func(string)) {
+func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog.Logger, name string, svc *store.Service, image string, src []byte, parsed *compose.Parsed, projectDir, prevWorkdir, extraDigest string, setStep func(string), fail func(string, error), succeed func(string)) {
 	project := projectName(name, singletonSlot)
 	slotDir := d.slotDir(name, singletonSlot)
 	slotPath := d.slotFile(name, singletonSlot)
@@ -1280,9 +1494,9 @@ func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog
 
 	h := sha256.New()
 	_, _ = h.Write(src)
-	_, _ = h.Write([]byte("\n" + image))
+	_, _ = h.Write([]byte("\n" + image + "\n" + extraDigest))
 	specHash := hex.EncodeToString(h.Sum(nil)[:8])
-	jl.op("spec hash=%s", specHash)
+	jl.op("spec hash=%s (bundle=%s)", specHash, orPlaceholder(extraDigest, "none"))
 
 	var old *containerRef
 	if svc.CurrentContainer != "" {
@@ -1297,8 +1511,12 @@ func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog
 		jl.op("no current container recorded")
 	}
 	// Only the singleton slot with identical image + compose counts as up to
-	// date; a different slot means the service is switching strategy.
+	// date; a different slot means the service is switching strategy. The new
+	// bundle is unused in that case, so restore the previous workdir.
 	if old != nil && old.slot == singletonSlot && old.imageID == img.ID && old.specHash == specHash {
+		if projectDir != "" && projectDir != prevWorkdir {
+			_ = d.st.SetServiceWorkdir(name, prevWorkdir)
+		}
 		if err := d.st.SetServiceCurrent(name, old.id, image, old.hostPort); err == nil {
 			succeed("already up to date")
 		} else {
@@ -1420,7 +1638,16 @@ func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog
 		if old != nil && strings.TrimSpace(svc.CurrentImage) != "" &&
 			(len(prevRendered) > 0 || (old.imageID != "" && old.imageID != img.ID)) {
 			jl.step("rollback: restoring previous singleton deployment (image %s)", svc.CurrentImage)
+			rollbackDir := projectDir
 			if len(prevRendered) > 0 {
+				// The previous rendered compose belongs to the previous bundle
+				// directory; resolve its relative paths there, not in the new
+				// (failed) bundle.
+				if old.projectDir != "" {
+					rollbackDir = old.projectDir
+				} else if prevWorkdir != "" {
+					rollbackDir = prevWorkdir
+				}
 				jl.block("rollback compose", string(prevRendered))
 				if werr := writeFileAtomic(slotPath, prevRendered, 0o644); werr != nil {
 					jl.op("rollback compose restore failed: %v", werr)
@@ -1432,7 +1659,7 @@ func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog
 				fail(step, cause)
 				return
 			}
-			if out, uerr := d.runCompose(ctx, "-p", project, "-f", slotPath, "--project-directory", projectDir, "up", "-d", "--remove-orphans"); uerr != nil {
+			if out, uerr := d.runCompose(ctx, "-p", project, "-f", slotPath, "--project-directory", rollbackDir, "up", "-d", "--remove-orphans"); uerr != nil {
 				jl.op("rollback up failed: %s", out)
 				fail(step, cause)
 				return

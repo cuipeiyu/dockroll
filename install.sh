@@ -359,16 +359,14 @@ if [ ! -f "$CONFIG_FILE" ]; then
 # docker_host: unix:///var/run/docker.sock
 # port_pool: "30000-50000"  # host-port scheme; random free port picked per deploy
 # nginx:
-#   mode: auto              # auto | host | docker | managed
-#   # image: nginx:stable-alpine
-#   # container: nginx
-#   # network: mynet
-#   # sites_dir: /var/lib/dockroll/sites
+#   mode: auto              # auto (host nginx if present) | host | managed
+#   # image: nginx:stable-alpine   # managed container image
+#   # container: dockroll-nginx   # managed container name
+#   # network: dockroll           # managed network name
+#   # root_dir: /var/lib/dockroll/nginx
 #   # secrets_dir: /var/lib/dockroll/secrets
-#   # bootstrap_dir: /var/lib/dockroll/nginx/bootstrap
 #   # http_port: 80
 #   # https_port: 443
-#   upstream_dir: /etc/nginx/upstreams
 # defaults:
 #   health_path: /healthz
 #   canary_seconds: 120
@@ -403,7 +401,7 @@ init_nginx() {
 	[ -d /etc/nginx ] || return 0
 	mkdir -p "$NGINX_UPSTREAM_DIR"
 	if ! command -v nginx >/dev/null 2>&1; then
-		printf '%s\n' "Note: no host nginx found (if nginx runs in a container, add 'include $NGINX_UPSTREAM_DIR/*.conf' manually)"
+		printf '%s\n' "Note: no host nginx found; for the managed nginx container use nginx.mode: managed (no manual include needed)"
 		return 0
 	fi
 	if [ ! -d /etc/nginx/conf.d ]; then
@@ -502,14 +500,17 @@ cat <<EOF
 3) Point your nginx site at the generated upstream:
    proxy_pass http://dockroll_<service>;   # '-' in service names becomes '_', e.g. api-gateway → dockroll_api_gateway
 4) Deploy and manage:
-   dockroll deploy api --image nginx:alpine --compose ./docker-compose.yml --workdir /srv/api --wait
+   dockroll deploy add ./docker-compose.yml
+   dockroll deploy push api --image nginx:alpine --wait
    dockroll services
    dockroll status api
    dockroll logs api                 # current slot's deploy.log; --full for the full operation log
    dockroll help                     # all subcommands
 5) Remote CI over SSH (forced command, no shell):
-   add this line to the dockroll user's authorized_keys:
+   create the dockroll user's .ssh dir and add this line to authorized_keys:
+     install -d -m 700 -o dockroll -g dockroll /home/dockroll/.ssh
      command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@host
    then from CI:
-     dockroll deploy api --image ghcr.io/me/api:\$SHA --host dockroll@this-host --wait
+     dockroll deploy add ./docker-compose.yml
+     dockroll deploy push api --image ghcr.io/me/api:\$SHA --host dockroll@this-host --wait
 EOF

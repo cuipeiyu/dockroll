@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cuipeiyu/dockroll/internal/bundle"
 	"github.com/cuipeiyu/dockroll/internal/upgrader"
 )
 
@@ -127,7 +128,7 @@ func TestServicesTableAndJSON(t *testing.T) {
 	if code != 0 || errb != "" {
 		t.Fatalf("code=%d stderr=%q", code, errb)
 	}
-	for _, want := range []string{"NAME", "STRATEGY", "api", "singleton", "app:2", "127.0.0.1:30001", "yes", "120s"} {
+	for _, want := range []string{"NAME", "STRATEGY", "api", "singleton", "app:2", "127.0.0.1:30001", "yes"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("table output missing %q:\n%s", want, out)
 		}
@@ -170,116 +171,114 @@ func TestStatus(t *testing.T) {
 	}
 }
 
-func TestDeployWaitSuccess(t *testing.T) {
+func TestDeployUnknownSubcommand(t *testing.T) {
+	code, _, errb := runCLI(t, "", "deploy", "api", "--image", "app:1", "--config", "/nonexistent/config.yaml")
+	if code != 1 || !strings.Contains(errb, "unknown deploy subcommand") {
+		t.Fatalf("legacy one-shot deploy: code=%d stderr=%q", code, errb)
+	}
+	code, _, errb = runCLI(t, "", "deploy", "--config", "/nonexistent/config.yaml")
+	if code != 1 || !strings.Contains(errb, "usage: dockroll deploy") {
+		t.Fatalf("missing subcommand: code=%d stderr=%q", code, errb)
+	}
+}
+
+func TestDeployPushWaitFollowsBackgroundJob(t *testing.T) {
 	old := pollInterval
 	pollInterval = time.Millisecond
 	defer func() { pollInterval = old }()
 
 	var calls int32
-	var gotBody map[string]string
+	var lastMeta bundle.Meta
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/internal/deploy":
-			_ = jsonDecodeBody(r, &gotBody)
+		case r.Method == http.MethodPost && r.URL.Path == "/internal/uploads":
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &lastMeta)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","kind":"deploy","status":"pending-upload"}`))
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/internal/uploads/"):
+			_, _ = io.Copy(io.Discard, r.Body)
 			w.WriteHeader(http.StatusAccepted)
-			_, _ = w.Write([]byte(`{"job_id":"j1","service":"api","image":"app:2","status":"queued"}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/internal/jobs/j1":
-			n := atomic.AddInt32(&calls, 1)
-			if n == 1 {
-				_, _ = w.Write([]byte(`{"job_id":"j1","service":"api","image":"app:2","status":"running","step":"compose up","created_at":"t0"}`))
+			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","task_id":"t1","kind":"deploy","status":"queued"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/internal/tasks/t1":
+			// The queue task finishes once the canary window starts; the
+			// deployment job keeps running in the background.
+			_, _ = w.Write([]byte(`{"task_id":"t1","kind":"deploy","status":"succeeded","step":"canary running (job j99)","result":"j99"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/internal/jobs/j99":
+			if atomic.AddInt32(&calls, 1) == 1 {
+				_, _ = w.Write([]byte(`{"job_id":"j99","service":"api","image":"app:2","status":"running","step":"canary","created_at":"t0"}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"job_id":"j1","service":"api","image":"app:2","status":"succeeded","step":"done","created_at":"t0","finished_at":"t1"}`))
+			_, _ = w.Write([]byte(`{"job_id":"j99","service":"api","image":"app:2","status":"succeeded","step":"done","created_at":"t0","finished_at":"t1"}`))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
 
-	composeFile := filepath.Join(t.TempDir(), "docker-compose.yml")
-	src := "services:\n  web:\n    image: app:1\n    ports: [\"8080:80\"]\n"
-	if err := os.WriteFile(composeFile, []byte(src), 0o644); err != nil {
+	tmp := t.TempDir()
+	t.Setenv("DOCKROLL_BUNDLE_DIR", filepath.Join(tmp, "bundle"))
+	t.Setenv("DOCKROLL_BUNDLE_META", filepath.Join(tmp, "bundle-meta"))
+	compose := filepath.Join(tmp, "docker-compose.yml")
+	if err := os.WriteFile(compose, []byte("services:\n  api:\n    image: app:1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	code, out, errb := runCLI(t, "", "deploy", "api", "--image", "app:2", "--compose", composeFile,
-		"--workdir", "/srv/api", "--wait", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	code, out, errb := runCLI(t, "", "deploy", "add", compose, "--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" {
-		t.Fatalf("code=%d stderr=%q stdout=%q", code, errb, out)
+		t.Fatalf("add: code=%d stderr=%q", code, errb)
 	}
-	if !strings.Contains(out, "step: compose up") || !strings.Contains(out, "succeeded (done)") {
-		t.Fatalf("wait output:\n%s", out)
+	code, out, errb = runCLI(t, "", "deploy", "push", "api", "--image", "app:2", "--wait",
+		"--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" {
+		t.Fatalf("push wait: code=%d out=%q err=%q", code, out, errb)
 	}
-	if gotBody["name"] != "api" || gotBody["image"] != "app:2" || gotBody["workdir"] != "/srv/api" || gotBody["compose"] != src {
-		t.Fatalf("request body = %#v", gotBody)
+	if !strings.Contains(out, "step: canary") || !strings.Contains(out, "succeeded (done)") {
+		t.Fatalf("wait output must follow the deployment job:\n%s", out)
+	}
+	if lastMeta.Deploy == nil || lastMeta.Deploy.Service != "api" || lastMeta.Deploy.Image != "app:2" {
+		t.Fatalf("deploy params = %+v", lastMeta.Deploy)
 	}
 }
 
-func TestDeployComposeFromStdinAndNoWait(t *testing.T) {
-	var gotBody map[string]string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = jsonDecodeBody(r, &gotBody)
-		w.WriteHeader(http.StatusAccepted)
-		_, _ = w.Write([]byte(`{"job_id":"j2","service":"api","status":"queued"}`))
-	}))
-	defer srv.Close()
-
-	src := "services:\n  web:\n    image: app:1\n"
-	code, out, errb := runCLI(t, src, "deploy", "api", "--compose", "-", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
-	if code != 0 || errb != "" {
-		t.Fatalf("code=%d stderr=%q", code, errb)
-	}
-	if !strings.Contains(out, "job j2 accepted") {
-		t.Fatalf("stdout=%q", out)
-	}
-	if gotBody["compose"] != src || gotBody["name"] != "api" {
-		t.Fatalf("body=%#v", gotBody)
-	}
-}
-
-func TestDeployWaitFailureAndTimeout(t *testing.T) {
+func TestDeployPushTaskFailureReported(t *testing.T) {
 	old := pollInterval
 	pollInterval = time.Millisecond
 	defer func() { pollInterval = old }()
 
-	var mode atomic.Value
-	mode.Store("fail")
+	var lastMeta bundle.Meta
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/internal/uploads":
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &lastMeta)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","kind":"deploy","status":"pending-upload"}`))
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/internal/uploads/"):
+			_, _ = io.Copy(io.Discard, r.Body)
 			w.WriteHeader(http.StatusAccepted)
-			_, _ = w.Write([]byte(`{"job_id":"j3","service":"api","status":"queued"}`))
-			return
+			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","task_id":"t2","kind":"deploy","status":"queued"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/internal/tasks/t2":
+			_, _ = w.Write([]byte(`{"task_id":"t2","kind":"deploy","status":"failed","step":"load compose","error":"no compose"}`))
+		default:
+			http.NotFound(w, r)
 		}
-		if mode.Load() == "fail" {
-			_, _ = w.Write([]byte(`{"job_id":"j3","service":"api","status":"failed","step":"canary","error":"boom","created_at":"t0"}`))
-			return
-		}
-		_, _ = w.Write([]byte(`{"job_id":"j3","service":"api","status":"running","step":"canary","created_at":"t0"}`))
 	}))
 	defer srv.Close()
 
-	code, out, errb := runCLI(t, "", "deploy", "api", "--image", "app:3", "--wait", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
-	if code != 1 || !strings.Contains(errb, "canary") || !strings.Contains(errb, "boom") {
-		t.Fatalf("failed deploy: code=%d stderr=%q", code, errb)
+	tmp := t.TempDir()
+	t.Setenv("DOCKROLL_BUNDLE_DIR", filepath.Join(tmp, "bundle"))
+	t.Setenv("DOCKROLL_BUNDLE_META", filepath.Join(tmp, "bundle-meta"))
+	compose := filepath.Join(tmp, "docker-compose.yml")
+	if err := os.WriteFile(compose, []byte("services:\n  api:\n    image: app:1\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(out, "step: canary") {
-		t.Fatalf("stdout=%q", out)
+	if code, _, errb := runCLI(t, "", "deploy", "add", compose, "--config", "/nonexistent/config.yaml"); code != 0 {
+		t.Fatalf("add failed: %q", errb)
 	}
-
-	mode.Store("run")
-	code, _, errb = runCLI(t, "", "deploy", "api", "--image", "app:3", "--wait", "--wait-timeout", "0s", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
-	if code != 1 || !strings.Contains(errb, "timed out") {
-		t.Fatalf("timeout: code=%d stderr=%q", code, errb)
-	}
-}
-
-func TestDeployArgumentErrors(t *testing.T) {
-	code, _, errb := runCLI(t, "", "deploy", "api", "--config", "/nonexistent/config.yaml")
-	if code != 1 || !strings.Contains(errb, "either --image or --compose") {
-		t.Fatalf("missing inputs: code=%d stderr=%q", code, errb)
-	}
-	code, _, errb = runCLI(t, "", "deploy", "--config", "/nonexistent/config.yaml")
-	if code != 1 || !strings.Contains(errb, "usage:") {
-		t.Fatalf("missing name: code=%d stderr=%q", code, errb)
+	code, _, errb := runCLI(t, "", "deploy", "push", "api", "--image", "app:2", "--wait",
+		"--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	if code != 1 || !strings.Contains(errb, "load compose") || !strings.Contains(errb, "no compose") {
+		t.Fatalf("task failure: code=%d stderr=%q", code, errb)
 	}
 }
 
@@ -354,7 +353,7 @@ func TestUnknownCommandAndHelp(t *testing.T) {
 		t.Fatalf("unknown: code=%d stderr=%q", code, errb)
 	}
 	code, out, errb := runCLI(t, "", "help")
-	if code != 0 || errb != "" || !strings.Contains(out, "dockroll deploy <name>") {
+	if code != 0 || errb != "" || !strings.Contains(out, "dockroll deploy add") {
 		t.Fatalf("help: code=%d out=%q stderr=%q", code, out, errb)
 	}
 	code, out, _ = runCLI(t, "", "version")
@@ -381,7 +380,7 @@ func stubUpgradeHooks(t *testing.T) {
 	origRestart := upgradeRestart
 	origWait := upgradeWait
 	upgradeBinaryPath = filepath.Join(t.TempDir(), "dockroll")
-	upgradeActiveJobs = func(c *apiClient) ([]jobInfo, error) { return nil, nil }
+	upgradeActiveJobs = func(c *apiClient) ([]jobInfo, []taskInfo, error) { return nil, nil, nil }
 	t.Cleanup(func() {
 		upgradeBinaryPath = origPath
 		upgradeRun = origRun
@@ -591,8 +590,8 @@ func TestUpgradeDefersRestartWhenDeploymentsActive(t *testing.T) {
 		return &upgrader.Result{OldVersion: "v1", NewVersion: "v2", Updated: true, Path: opt.BinaryPath}, nil
 	}
 	upgradeActive = func() bool { return true }
-	upgradeActiveJobs = func(c *apiClient) ([]jobInfo, error) {
-		return []jobInfo{{ID: "j7", Service: "api", Status: "running", Step: "canary"}}, nil
+	upgradeActiveJobs = func(c *apiClient) ([]jobInfo, []taskInfo, error) {
+		return []jobInfo{{ID: "j7", Service: "api", Status: "running", Step: "canary"}}, nil, nil
 	}
 	upgradePrompt = func(string) (bool, bool) {
 		t.Fatal("prompt must not run when deployments are active")
@@ -630,7 +629,7 @@ func TestUpgradeActiveQueryFailureDoesNotRestart(t *testing.T) {
 		return false, false
 	}
 
-	upgradeActiveJobs = func(c *apiClient) ([]jobInfo, error) { return nil, errors.New("connection refused") }
+	upgradeActiveJobs = func(c *apiClient) ([]jobInfo, []taskInfo, error) { return nil, nil, errors.New("connection refused") }
 	code, _, errb := runCLI(t, "", "upgrade", "--config", "/nonexistent/config.yaml")
 	if code != 1 || !strings.Contains(errb, "cannot query active deployments: connection refused") {
 		t.Fatalf("query error: code=%d stderr=%q", code, errb)
@@ -640,7 +639,7 @@ func TestUpgradeActiveQueryFailureDoesNotRestart(t *testing.T) {
 	}
 
 	// An older daemon without /internal/active falls back to the prompt flow.
-	upgradeActiveJobs = func(c *apiClient) ([]jobInfo, error) { return nil, errEndpointUnsupported }
+	upgradeActiveJobs = func(c *apiClient) ([]jobInfo, []taskInfo, error) { return nil, nil, errEndpointUnsupported }
 	upgradePrompt = func(string) (bool, bool) { return false, true }
 	upgradeRestart = func() error { t.Fatal("must not restart when declined"); return nil }
 	code, out, errb := runCLI(t, "", "upgrade", "--config", "/nonexistent/config.yaml")
@@ -792,19 +791,43 @@ func TestNginxReload(t *testing.T) {
 	}
 }
 
-func TestNginxPushRollbackStatusSecret(t *testing.T) {
-	var lastBody []byte
+func TestNginxAddPushStatusSecret(t *testing.T) {
 	var lastQuery string
+	var lastMeta bundle.Meta
+	var lastArchiveEntries map[string]bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/internal/sites/api/push":
-			lastBody, _ = io.ReadAll(r.Body)
+		case r.Method == http.MethodPost && r.URL.Path == "/internal/uploads":
+			body, _ := io.ReadAll(r.Body)
+			if err := json.Unmarshal(body, &lastMeta); err != nil {
+				t.Errorf("decode meta: %v", err)
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","kind":"nginx","status":"pending-upload"}`))
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/internal/uploads/"):
 			lastQuery = r.URL.RawQuery
-			_, _ = w.Write([]byte(`{"site":"api","release":"abc123def456","previous":"old1","changed":true,"reloaded":true}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/internal/sites/api/rollback":
-			_, _ = w.Write([]byte(`{"site":"api","release":"old1","previous":"abc123def456","changed":true,"reloaded":true}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/internal/sites":
-			_, _ = w.Write([]byte(`{"sites":[{"site":"api","current":"abc123def456","previous":"old1","releases":[{"id":"abc123def456","created_at":"2026-12-24T00:00:00Z","current":true}]}]}`))
+			gz, err := gzip.NewReader(r.Body)
+			if err != nil {
+				t.Errorf("archive not gzip: %v", err)
+			} else {
+				tr := tar.NewReader(gz)
+				lastArchiveEntries = map[string]bool{}
+				for {
+					hdr, herr := tr.Next()
+					if herr == io.EOF {
+						break
+					}
+					if herr != nil {
+						t.Errorf("tar: %v", herr)
+						break
+					}
+					lastArchiveEntries[hdr.Name] = true
+				}
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","task_id":"task123","kind":"nginx-apply","status":"queued"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/internal/nginx/status":
+			_, _ = w.Write([]byte(`{"active_id":"cfg1","active_dir":"/var/lib/dockroll/nginx/cfg1","tasks":[{"task_id":"task123","kind":"nginx-apply","status":"succeeded","step":"active cfg1"}]}`))
 		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/internal/secrets/"):
 			b, _ := io.ReadAll(r.Body)
 			_, _ = w.Write([]byte(`{"name":"tls/api.key","bytes":` + fmt.Sprintf("%d", len(b)) + `}`))
@@ -814,60 +837,42 @@ func TestNginxPushRollbackStatusSecret(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	siteDir := filepath.Join(t.TempDir(), "api")
-	if err := os.MkdirAll(filepath.Join(siteDir, "conf"), 0o755); err != nil {
+	tmp := t.TempDir()
+	t.Setenv("DOCKROLL_BUNDLE_DIR", filepath.Join(tmp, "bundle"))
+	t.Setenv("DOCKROLL_BUNDLE_META", filepath.Join(tmp, "bundle-meta"))
+	confDir := filepath.Join(tmp, "src", "conf.d")
+	if err := os.MkdirAll(confDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(siteDir, "static"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(siteDir, "conf", "api.conf"), []byte("server { listen 80; }"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(siteDir, "static", "index.html"), []byte("hi"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(confDir, "api.conf"), []byte("server { listen 80; }"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	code, out, errb := runCLI(t, "", "nginx", "push", "api", siteDir,
+	code, out, errb := runCLI(t, "", "nginx", "add", confDir, "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" || !strings.Contains(out, "bundle ") {
+		t.Fatalf("add: code=%d out=%q err=%q", code, out, errb)
+	}
+	code, out, errb = runCLI(t, "", "nginx", "push",
 		"--check", "http://127.0.0.1:7333/healthz",
 		"--url", srv.URL, "--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" {
 		t.Fatalf("push: code=%d out=%q err=%q", code, out, errb)
 	}
-	if !strings.Contains(out, "release abc123def456") || !strings.Contains(out, "reloaded=yes") {
+	if !strings.Contains(out, "verified") || !strings.Contains(out, "task123") {
 		t.Fatalf("push out=%q", out)
+	}
+	if lastMeta.Kind != "nginx" || len(lastMeta.Files) != 1 || lastMeta.Files[0].Path != "conf.d/api.conf" {
+		t.Fatalf("meta = %+v", lastMeta)
+	}
+	if !lastArchiveEntries["conf.d/api.conf"] {
+		t.Fatalf("archive entries = %v", lastArchiveEntries)
 	}
 	if !strings.Contains(lastQuery, "check=http%3A%2F%2F127.0.0.1%3A7333%2Fhealthz") {
 		t.Fatalf("check query = %q", lastQuery)
 	}
-	// The archive is gzip'ed tar containing conf/api.conf and static/index.html.
-	gz, err := gzip.NewReader(bytes.NewReader(lastBody))
-	if err != nil {
-		t.Fatalf("archive not gzip: %v", err)
-	}
-	tr := tar.NewReader(gz)
-	names := map[string]bool{}
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		names[hdr.Name] = true
-	}
-	if !names["conf/api.conf"] || !names["static/index.html"] {
-		t.Fatalf("archive entries = %v", names)
-	}
-
-	code, out, errb = runCLI(t, "", "nginx", "rollback", "api", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
-	if code != 0 || errb != "" || !strings.Contains(out, "release old1") {
-		t.Fatalf("rollback: code=%d out=%q err=%q", code, out, errb)
-	}
 
 	code, out, errb = runCLI(t, "", "nginx", "status", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
-	if code != 0 || errb != "" || !strings.Contains(out, "abc123def456") || !strings.Contains(out, "old1") {
+	if code != 0 || errb != "" || !strings.Contains(out, "cfg1") || !strings.Contains(out, "task123") {
 		t.Fatalf("status: code=%d out=%q err=%q", code, out, errb)
 	}
 
@@ -878,21 +883,76 @@ func TestNginxPushRollbackStatusSecret(t *testing.T) {
 	}
 }
 
-func TestBuildSiteArchiveRejectsSymlink(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(dir, "conf"), 0o755); err != nil {
+func TestDeployAddPushUsesBundle(t *testing.T) {
+	var lastMeta bundle.Meta
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/internal/uploads":
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &lastMeta)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","kind":"deploy","status":"pending-upload"}`))
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/internal/uploads/"):
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","task_id":"task999","kind":"deploy","status":"queued"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	t.Setenv("DOCKROLL_BUNDLE_DIR", filepath.Join(tmp, "bundle"))
+	t.Setenv("DOCKROLL_BUNDLE_META", filepath.Join(tmp, "bundle-meta"))
+	compose := filepath.Join(tmp, "docker-compose.yml")
+	if err := os.WriteFile(compose, []byte("services:\n  api:\n    image: app:1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(dir, "conf")); err != nil {
+	envFile := filepath.Join(tmp, ".env")
+	if err := os.WriteFile(envFile, []byte("A=1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "conf"), 0o755); err != nil {
-		t.Fatal(err)
+	code, out, errb := runCLI(t, "", "deploy", "add", compose, envFile, "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" || !strings.Contains(out, "bundle ") {
+		t.Fatalf("add: code=%d out=%q err=%q", code, out, errb)
 	}
-	if err := os.Symlink("/etc/passwd", filepath.Join(dir, "conf", "leak.conf")); err != nil {
-		t.Fatal(err)
+	code, out, errb = runCLI(t, "", "deploy", "push", "api", "--image", "app:2",
+		"--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" || !strings.Contains(out, "task999") {
+		t.Fatalf("push: code=%d out=%q err=%q", code, out, errb)
 	}
-	if _, err := buildSiteArchive(dir); err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Fatalf("expected symlink rejection, got %v", err)
+	if lastMeta.Deploy == nil || lastMeta.Deploy.Service != "api" || lastMeta.Deploy.Image != "app:2" {
+		t.Fatalf("deploy params = %+v", lastMeta.Deploy)
+	}
+	if len(lastMeta.Files) != 2 {
+		t.Fatalf("files = %+v", lastMeta.Files)
+	}
+}
+
+func TestUpgradeDefersRestartWhenTasksActive(t *testing.T) {
+	stubUpgradeHooks(t)
+	upgradeRun = func(ctx context.Context, opt upgrader.Options) (*upgrader.Result, error) {
+		return &upgrader.Result{OldVersion: "v1", NewVersion: "v2", Updated: true, Path: opt.BinaryPath}, nil
+	}
+	upgradeActive = func() bool { return true }
+	upgradeActiveJobs = func(c *apiClient) ([]jobInfo, []taskInfo, error) {
+		return nil, []taskInfo{{ID: "t9", Kind: "nginx-apply", Status: "running", Step: "running"}}, nil
+	}
+	upgradePrompt = func(string) (bool, bool) {
+		t.Fatal("prompt must not run when tasks are active")
+		return false, false
+	}
+	upgradeRestart = func() error { t.Fatal("restart must not run when tasks are active"); return nil }
+
+	code, out, errb := runCLI(t, "", "upgrade", "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errb)
+	}
+	if !strings.Contains(out, "task t9 kind=nginx-apply status=running") {
+		t.Fatalf("output missing task line:\n%s", out)
+	}
+	if !upgrader.RestartPending(upgradeBinaryPath) {
+		t.Fatal("restart marker was not written")
 	}
 }

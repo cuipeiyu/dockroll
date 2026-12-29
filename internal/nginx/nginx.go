@@ -27,15 +27,17 @@ const (
 )
 
 type Manager struct {
-	dk          *docker.Client
-	mode        string // host | docker
-	container   string // container name/ID selector (resolved dynamically on every call)
-	containerID string // last resolved container id
-	kind        AddressKind
-	network     string
-	upstreamDir string
-	reloadCmd   string
-	validateCmd string
+	dk            *docker.Client
+	mode          string // host | docker
+	container     string // container name/ID selector (resolved dynamically on every call)
+	containerID   string // last resolved container id
+	kind          AddressKind
+	network       string
+	upstreamDir   string
+	upstreamDirFn func() string
+	mirrorDirFn   func() string
+	reloadCmd     string
+	validateCmd   string
 
 	mu sync.Mutex // global nginx transaction lock (config writes + reloads)
 }
@@ -47,11 +49,28 @@ type Server struct {
 	FailTimeout int
 }
 
-func (m *Manager) Mode() string        { return m.mode }
-func (m *Manager) Kind() AddressKind   { return m.kind }
-func (m *Manager) Network() string     { return m.network }
-func (m *Manager) UpstreamDir() string { return m.upstreamDir }
-func (m *Manager) ContainerID() string { return m.containerID }
+func (m *Manager) Mode() string      { return m.mode }
+func (m *Manager) Kind() AddressKind { return m.kind }
+func (m *Manager) Network() string   { return m.network }
+func (m *Manager) UpstreamDir() string {
+	if m.upstreamDirFn != nil {
+		if d := m.upstreamDirFn(); d != "" {
+			return d
+		}
+	}
+	return m.upstreamDir
+}
+
+// SetUpstreamDirFunc makes the upstream directory dynamic: in managed mode it
+// resolves to the active nginx config directory's upstreams folder.
+func (m *Manager) SetUpstreamDirFunc(fn func() string) { m.upstreamDirFn = fn }
+
+// SetUpstreamMirrorDirFunc mirrors every upstream write into a second
+// directory. Host mode uses this to keep the active working directory's
+// upstreams in sync with /etc/nginx/upstreams, so a later config revert does
+// not bring back stale server lists.
+func (m *Manager) SetUpstreamMirrorDirFunc(fn func() string) { m.mirrorDirFn = fn }
+func (m *Manager) ContainerID() string                       { return m.containerID }
 
 // WithLock runs fn under the global nginx transaction lock. Config writes and
 // reloads (upstreams, site releases, image swaps) must share this lock so two
@@ -143,34 +162,36 @@ func New(ctx context.Context, nc config.Nginx, dk *docker.Client) (*Manager, err
 			return nil, errors.New("nginx.mode=host but no host nginx process was detected (neither /run/nginx.pid nor the systemd unit is active)")
 		}
 	case "docker":
+		// Internal only: set by EnsureManaged for the dockroll-managed
+		// container. External nginx containers are not adopted or managed.
 		if len(cands) == 0 {
 			if nc.Container != "" {
-				return nil, fmt.Errorf("nginx.mode=docker but no running container named %q was found", nc.Container)
+				return nil, fmt.Errorf("managed nginx container %q is not running", nc.Container)
 			}
-			return nil, errors.New("nginx.mode=docker but no running nginx container was found (set nginx.container)")
+			return nil, errors.New("managed nginx container is not running")
 		}
 		if len(cands) > 1 {
 			return nil, fmt.Errorf("multiple nginx containers found [%s]; set nginx.container to pick one", candNames(cands))
 		}
-		mode = "docker"
 	case "auto":
 		switch {
-		case len(cands) > 0 && hostAlive:
-			return nil, fmt.Errorf("detected both host nginx and nginx container(s) [%s]; set nginx.mode explicitly (host or docker)", candNames(cands))
-		case len(cands) > 1:
-			return nil, fmt.Errorf("multiple nginx containers found [%s]; set nginx.container to pick one", candNames(cands))
-		case len(cands) == 1:
-			mode = "docker"
 		case hostAlive:
 			mode = "host"
+		case len(cands) > 0:
+			return nil, fmt.Errorf("found nginx container(s) [%s] but external nginx containers are not supported; "+
+				"use nginx.mode: managed to let dockroll run its own nginx", candNames(cands))
 		default:
-			return nil, errors.New("no nginx detected: no host nginx process and no running nginx container (set nginx.mode / nginx.container explicitly)")
+			return nil, errors.New("no host nginx detected; use nginx.mode: managed to let dockroll run its own nginx")
 		}
 	default:
-		return nil, fmt.Errorf("unknown nginx.mode %q (want auto|host|docker)", nc.Mode)
+		return nil, fmt.Errorf("unknown nginx.mode %q (want auto|host|managed)", nc.Mode)
 	}
 
-	m := &Manager{dk: dk, mode: mode, container: strings.TrimSpace(nc.Container), upstreamDir: nc.UpstreamDir, reloadCmd: nc.ReloadCommand, validateCmd: nc.ValidateCommand}
+	upstreamDir := "/etc/nginx/upstreams"
+	if mode != "host" {
+		upstreamDir = filepath.Join(nc.RootDir, "upstreams")
+	}
+	m := &Manager{dk: dk, mode: mode, container: strings.TrimSpace(nc.Container), upstreamDir: upstreamDir, reloadCmd: nc.ReloadCommand, validateCmd: nc.ValidateCommand}
 	if mode == "host" {
 		m.kind = AddressHostPort
 		return m, nil
@@ -383,7 +404,7 @@ func (m *Manager) Reload(ctx context.Context) error {
 // HasUpstreamInclude dumps the effective nginx config and checks whether the
 // upstream dir is referenced. Best effort: used for a startup warning only.
 func (m *Manager) HasUpstreamInclude(ctx context.Context) (bool, error) {
-	needle := strings.TrimRight(m.upstreamDir, "/")
+	needle := strings.TrimRight(m.UpstreamDir(), "/")
 	switch m.mode {
 	case "host":
 		out, err := exec.CommandContext(ctx, "nginx", "-T").CombinedOutput()
@@ -410,7 +431,7 @@ func UpstreamName(service string) string {
 }
 
 func (m *Manager) UpstreamPath(service string) string {
-	return filepath.Join(m.upstreamDir, service+".conf")
+	return filepath.Join(m.UpstreamDir(), service+".conf")
 }
 
 // Markers delimiting the server lines dockroll owns inside an upstream block.
@@ -448,111 +469,338 @@ func (m *Manager) RenderUpstream(service string, servers []Server, keepalive int
 	return b.Bytes()
 }
 
-type lineSpan struct{ start, end int }
-
-// findMarkerLines returns spans (start..end, newline inclusive) of lines whose
-// text without CR/LF equals prefix+name.
-func findMarkerLines(data []byte, prefix, name string) []lineSpan {
-	want := prefix + name
-	var spans []lineSpan
-	for pos := 0; pos < len(data); {
-		end := len(data)
-		if i := bytes.IndexByte(data[pos:], '\n'); i >= 0 {
-			end = pos + i + 1
-		}
-		line := strings.TrimSpace(string(data[pos:end]))
-		if line == want {
-			spans = append(spans, lineSpan{pos, end})
-		}
-		pos = end
+// RenderUpstreamFile renders a complete new upstream file (dockroll header
+// plus the upstream block), matching what WriteUpstream writes when creating a
+// file from scratch.
+func RenderUpstreamFile(service string, servers []Server, keepalive int) []byte {
+	name := UpstreamName(service)
+	var b bytes.Buffer
+	b.Write(fileHeader)
+	fmt.Fprintf(&b, "upstream %s {\n", name)
+	fmt.Fprintf(&b, "    %s%s\n", markerBeginPrefix, name)
+	b.Write(RenderServerLines(servers))
+	fmt.Fprintf(&b, "    %s%s\n", markerEndPrefix, name)
+	if keepalive > 0 {
+		fmt.Fprintf(&b, "    keepalive %d;\n", keepalive)
 	}
-	return spans
+	b.WriteString("}\n")
+	return b.Bytes()
 }
 
-// spliceManaged replaces only the dockroll-owned block in an existing file.
-// Bytes before the begin marker and after the end marker are kept verbatim.
-// Files written by older dockroll versions (pre-marker format) are migrated
-// as a whole; any other file without markers is rejected and left untouched.
-func spliceManaged(existing []byte, name string, rendered []byte) ([]byte, error) {
-	rb := findMarkerLines(rendered, markerBeginPrefix, name)
-	re := findMarkerLines(rendered, markerEndPrefix, name)
-	if len(rb) != 1 || len(re) != 1 || rb[0].start >= re[0].start {
-		return nil, fmt.Errorf("internal: rendered upstream for %s lacks valid markers", name)
+// RenderServerLines renders only the server lines dockroll owns inside an
+// upstream block (no markers, no upstream header).
+func RenderServerLines(servers []Server) []byte {
+	var b bytes.Buffer
+	if len(servers) == 0 {
+		// nginx rejects an upstream with no server entries ("no servers are
+		// inside upstream"). Keep a disabled placeholder so a service that is
+		// referenced in config but not deployed yet (or temporarily stopped)
+		// still yields a valid config and answers 502 until a deploy adds the
+		// real server.
+		b.WriteString("    server 127.0.0.1:1 down;\n")
+		return b.Bytes()
 	}
-	block := rendered[rb[0].start:re[0].end]
-
-	eb := findMarkerLines(existing, markerBeginPrefix, name)
-	ee := findMarkerLines(existing, markerEndPrefix, name)
-	switch {
-	case len(eb) == 0 && len(ee) == 0:
-		if bytes.HasPrefix(existing, []byte(legacyHeader)) {
-			out := make([]byte, 0, len(fileHeader)+len(rendered))
-			out = append(out, fileHeader...)
-			return append(out, rendered...), nil
+	for _, s := range servers {
+		fmt.Fprintf(&b, "    server %s", s.Addr)
+		if s.Weight > 0 {
+			fmt.Fprintf(&b, " weight=%d", s.Weight)
 		}
-		return nil, fmt.Errorf("existing file has no dockroll markers for %s; "+
-			"wrap your own entries or delete the file so dockroll can recreate it",
-			name)
-	case len(eb) != 1 || len(ee) != 1 || eb[0].start >= ee[0].start:
-		return nil, fmt.Errorf("malformed dockroll markers for %s: need exactly one begin before one end", name)
+		fmt.Fprintf(&b, " max_fails=%d fail_timeout=%ds;\n", s.MaxFails, s.FailTimeout)
 	}
-	out := make([]byte, 0, len(existing)-(ee[0].end-eb[0].start)+len(block))
-	out = append(out, existing[:eb[0].start]...)
-	out = append(out, block...)
-	out = append(out, existing[ee[0].end:]...)
-	return out, nil
+	return b.Bytes()
+}
+
+// upstreamDoc is an upstream file split around its dockroll-owned marker pair.
+type upstreamDoc struct {
+	before []byte // everything before the begin marker line
+	begin  []byte // the begin marker line, newline included
+	body   []byte // bytes between the marker lines (dockroll-owned servers)
+	end    []byte // the end marker line, newline included
+	after  []byte // everything after the end marker line
+}
+
+func (d upstreamDoc) bytes() []byte {
+	out := make([]byte, 0, len(d.before)+len(d.begin)+len(d.body)+len(d.end)+len(d.after))
+	out = append(out, d.before...)
+	out = append(out, d.begin...)
+	out = append(out, d.body...)
+	out = append(out, d.end...)
+	out = append(out, d.after...)
+	return out
+}
+
+func upstreamHeader(line, name string) bool {
+	t := strings.TrimSpace(line)
+	if !strings.HasPrefix(t, "upstream") {
+		return false
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(t, "upstream"))
+	if rest == name+" {" || rest == name+"{" {
+		return true
+	}
+	return false
+}
+
+func braceDelta(line string) int {
+	if i := strings.IndexByte(line, '#'); i >= 0 {
+		line = line[:i]
+	}
+	return strings.Count(line, "{") - strings.Count(line, "}")
+}
+
+func findUpstreamEnd(lines []string, header int, name string) (int, error) {
+	depth := 0
+	for i := header; i < len(lines); i++ {
+		d := braceDelta(lines[i])
+		if i == header {
+			opens := strings.Count(lines[i], "{")
+			closes := strings.Count(lines[i], "}")
+			if opens == 0 {
+				return -1, fmt.Errorf("malformed upstream %s: missing opening brace", name)
+			}
+			if opens > 0 && closes > 0 && opens == closes {
+				return i, nil // compact single-line block, handled by caller
+			}
+		}
+		depth += d
+		if depth == 0 {
+			return i, nil
+		}
+		if depth < 0 {
+			return -1, fmt.Errorf("malformed upstream %s: unbalanced braces", name)
+		}
+	}
+	return -1, fmt.Errorf("malformed upstream %s: missing closing brace", name)
+}
+
+func inlineBraces(line string) string {
+	i := strings.IndexByte(line, '{')
+	j := strings.LastIndexByte(line, '}')
+	if i < 0 || j <= i {
+		return ""
+	}
+	return line[i+1 : j]
+}
+
+// parseUpstreamDoc splits content around the dockroll marker pair of name.
+// Missing pieces are created layer by layer: a missing upstream block is
+// appended at the bottom of the file, missing markers are inserted at the top
+// of the upstream block. Malformed or duplicate structures are rejected.
+func parseUpstreamDoc(content []byte, name string) (upstreamDoc, error) {
+	lines := strings.SplitAfter(string(content), "\n")
+	header := -1
+	for i, ln := range lines {
+		if upstreamHeader(ln, name) {
+			if header >= 0 {
+				return upstreamDoc{}, fmt.Errorf("malformed upstream %s: multiple upstream blocks", name)
+			}
+			header = i
+		}
+	}
+	if header < 0 {
+		if len(content) > 0 && !bytes.HasSuffix(content, []byte("\n")) {
+			content = append(append([]byte{}, content...), '\n')
+		}
+		content = append(append([]byte{}, content...), []byte("upstream "+name+" {\n}\n")...)
+		lines = strings.SplitAfter(string(content), "\n")
+		for i, ln := range lines {
+			if upstreamHeader(ln, name) {
+				header = i
+				break
+			}
+		}
+	}
+	end, err := findUpstreamEnd(lines, header, name)
+	if err != nil {
+		return upstreamDoc{}, err
+	}
+	if end == header {
+		if strings.TrimSpace(inlineBraces(lines[header])) != "" {
+			return upstreamDoc{}, fmt.Errorf("malformed upstream %s: expected { and } on separate lines", name)
+		}
+		lines[header] = "upstream " + name + " {\n"
+		newLines := make([]string, 0, len(lines)+1)
+		newLines = append(newLines, lines[:header+1]...)
+		newLines = append(newLines, "}\n")
+		newLines = append(newLines, lines[header+1:]...)
+		lines = newLines
+		end = header + 1
+	}
+	begin, endMark := -1, -1
+	for i, ln := range lines {
+		t := strings.TrimSpace(ln)
+		isB := t == markerBeginPrefix+name
+		isE := t == markerEndPrefix+name
+		if !isB && !isE {
+			continue
+		}
+		if i <= header || i >= end {
+			return upstreamDoc{}, fmt.Errorf("malformed upstream %s: marker outside upstream block", name)
+		}
+		if isB {
+			if begin >= 0 || endMark >= 0 {
+				return upstreamDoc{}, fmt.Errorf("malformed dockroll markers for %s: need exactly one begin before one end", name)
+			}
+			begin = i
+		} else {
+			if endMark >= 0 || begin < 0 {
+				return upstreamDoc{}, fmt.Errorf("malformed dockroll markers for %s: need exactly one begin before one end", name)
+			}
+			endMark = i
+		}
+	}
+	if begin < 0 && endMark < 0 {
+		ins := []string{"    " + markerBeginPrefix + name + "\n", "    " + markerEndPrefix + name + "\n"}
+		newLines := make([]string, 0, len(lines)+2)
+		newLines = append(newLines, lines[:header+1]...)
+		newLines = append(newLines, ins...)
+		newLines = append(newLines, lines[header+1:]...)
+		lines = newLines
+		begin, endMark = header+1, header+2
+	} else if begin < 0 || endMark < 0 {
+		return upstreamDoc{}, fmt.Errorf("malformed dockroll markers for %s: need exactly one begin before one end", name)
+	}
+	join := func(parts []string) []byte { return []byte(strings.Join(parts, "")) }
+	return upstreamDoc{
+		before: join(lines[:begin]),
+		begin:  []byte(lines[begin]),
+		body:   join(lines[begin+1 : endMark]),
+		end:    []byte(lines[endMark]),
+		after:  join(lines[endMark+1:]),
+	}, nil
+}
+
+// ApplySeed renders a complete upstream file from a seed template: everything
+// outside the dockroll markers comes from the seed verbatim, the marker body
+// is replaced with the rendered server lines. Missing upstream blocks or
+// markers in the seed are created; malformed markers are rejected.
+func ApplySeed(service string, seed []byte, servers []Server) ([]byte, error) {
+	name := UpstreamName(service)
+	doc, err := parseUpstreamDoc(seed, name)
+	if err != nil {
+		return nil, fmt.Errorf("upstream seed for %s: %w", service, err)
+	}
+	doc.body = RenderServerLines(servers)
+	return doc.bytes(), nil
+}
+
+// spliceManaged replaces only the dockroll-owned block in an existing file,
+// inserting a missing upstream block or missing markers when needed. Bytes
+// outside the markers are kept verbatim.
+func spliceManaged(existing []byte, name string, rendered []byte) ([]byte, error) {
+	rp, err := parseUpstreamDoc(rendered, name)
+	if err != nil {
+		return nil, fmt.Errorf("internal: rendered upstream for %s: %w", name, err)
+	}
+	ep, err := parseUpstreamDoc(existing, name)
+	if err != nil {
+		return nil, err
+	}
+	ep.body = rp.body
+	return ep.bytes(), nil
 }
 
 // WriteUpstream writes the rendered upstream. When the file does not exist it
-// is created with markers; when it exists only the marked block is replaced,
-// leaving everything outside the markers verbatim. prev is the full previous
-// file content so callers can restore it if the nginx reload fails.
+// is created with markers; when it exists only the marked block is replaced
+// (missing upstream block/markers are inserted as needed), leaving everything
+// outside the markers verbatim. prev is the full previous file content so
+// callers can restore it if the nginx reload fails.
 func (m *Manager) WriteUpstream(service string, content []byte) (prev []byte, existed bool, changed bool, err error) {
 	path := m.UpstreamPath(service)
 	name := UpstreamName(service)
+	var out []byte
 	if b, e := os.ReadFile(path); e == nil {
 		prev = b
 		existed = true
+		if bytes.HasPrefix(prev, []byte(legacyHeader)) {
+			out = append(append([]byte{}, fileHeader...), content...)
+		} else {
+			merged, serr := spliceManaged(prev, name, content)
+			if serr != nil {
+				return prev, true, false, fmt.Errorf("upstream file %s: %w", path, serr)
+			}
+			if bytes.Equal(prev, merged) {
+				return prev, true, false, nil
+			}
+			out = merged
+		}
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return nil, false, false, e
-	}
-
-	out := content
-	if existed {
-		merged, serr := spliceManaged(prev, name, content)
-		if serr != nil {
-			return prev, true, false, fmt.Errorf("upstream file %s: %w", path, serr)
-		}
-		if bytes.Equal(prev, merged) {
-			return prev, true, false, nil
-		}
-		out = merged
 	} else {
 		out = append(append([]byte{}, fileHeader...), content...)
 	}
-
-	if err := os.MkdirAll(m.upstreamDir, 0o755); err != nil {
+	if err := os.MkdirAll(m.UpstreamDir(), 0o755); err != nil {
 		return prev, existed, false, err
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, out, 0o644); err != nil {
+		_ = os.Remove(tmp)
 		return prev, existed, false, err
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return prev, existed, false, err
 	}
+	m.mirrorUpstream(path, out)
 	return prev, existed, true, nil
+}
+
+// mirrorUpstream copies a just-written upstream file into the mirror dir when
+// configured and different from path's dir (host mode active working dir).
+func (m *Manager) mirrorUpstream(path string, content []byte) {
+	if m.mirrorDirFn == nil {
+		return
+	}
+	dir := m.mirrorDirFn()
+	if dir == "" || filepath.Clean(dir) == filepath.Clean(filepath.Dir(path)) {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	dst := filepath.Join(dir, filepath.Base(path))
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, content, 0o644); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+	}
 }
 
 func (m *Manager) RestoreUpstream(service string, prev []byte, existed bool) error {
 	path := m.UpstreamPath(service)
 	if !existed {
-		return os.Remove(path)
+		err := os.Remove(path)
+		if errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
+		if err == nil {
+			m.removeMirrored(path)
+		}
+		return err
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, prev, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	m.mirrorUpstream(path, prev)
+	return nil
+}
+
+// removeMirrored deletes the mirror copy of an upstream file, keeping the
+// active working directory in sync when a failed write is rolled back.
+func (m *Manager) removeMirrored(path string) {
+	if m.mirrorDirFn == nil {
+		return
+	}
+	dir := m.mirrorDirFn()
+	if dir == "" || filepath.Clean(dir) == filepath.Clean(filepath.Dir(path)) {
+		return
+	}
+	_ = os.Remove(filepath.Join(dir, filepath.Base(path)))
 }

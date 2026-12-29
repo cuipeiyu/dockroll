@@ -8,33 +8,38 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
+	"github.com/cuipeiyu/dockroll/internal/bundle"
 	"github.com/cuipeiyu/dockroll/internal/deployer"
-	"github.com/cuipeiyu/dockroll/internal/sites"
+	"github.com/cuipeiyu/dockroll/internal/nginxconf"
 	"github.com/cuipeiyu/dockroll/internal/store"
 )
 
 type Server struct {
 	st      *store.Store
 	dep     *deployer.Deployer
-	sites   *sites.Manager
+	nc      *nginxconf.Manager
+	notify  func()
 	log     *slog.Logger
 	version string
 }
 
-func New(st *store.Store, dep *deployer.Deployer, siteMgr *sites.Manager, log *slog.Logger, version string) http.Handler {
-	s := &Server{st: st, dep: dep, sites: siteMgr, log: log, version: version}
+func New(st *store.Store, dep *deployer.Deployer, nc *nginxconf.Manager, notify func(), log *slog.Logger, version string) http.Handler {
+	if notify == nil {
+		notify = func() {}
+	}
+	s := &Server{st: st, dep: dep, nc: nc, notify: notify, log: log, version: version}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /internal/deploy", s.handleDeploy)
 	mux.HandleFunc("GET /internal/jobs/{id}", s.handleJob)
 	mux.HandleFunc("GET /internal/services", s.handleServices)
 	mux.HandleFunc("GET /internal/active", s.handleActive)
+	mux.HandleFunc("POST /internal/uploads", s.handleUploadInit)
+	mux.HandleFunc("PUT /internal/uploads/{id}", s.handleUploadPut)
+	mux.HandleFunc("GET /internal/tasks/{id}", s.handleTask)
+	mux.HandleFunc("GET /internal/tasks", s.handleTaskList)
 	mux.HandleFunc("POST /internal/nginx/reload", s.handleNginxReload)
-	mux.HandleFunc("POST /internal/sites/{site}/push", s.handleSitePush)
-	mux.HandleFunc("POST /internal/sites/{site}/rollback", s.handleSiteRollback)
-	mux.HandleFunc("GET /internal/sites", s.handleSites)
+	mux.HandleFunc("GET /internal/nginx/status", s.handleNginxStatus)
 	mux.HandleFunc("PUT /internal/secrets/{name...}", s.handleSecretPut)
 	mux.HandleFunc("GET /internal/healthz", s.handleHealth)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
@@ -49,84 +54,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
-}
-
-func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
-	raw, rerr := io.ReadAll(r.Body)
-	if rerr != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(rerr, &mbe) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
-			return
-		}
-		writeErr(w, http.StatusBadRequest, "read body: "+rerr.Error())
-		return
-	}
-
-	var body struct {
-		Name    string `json:"name"`
-		Image   string `json:"image"`
-		Compose string `json:"compose"`
-		Workdir string `json:"workdir"`
-	}
-	name := r.URL.Query().Get("name")
-	image := r.URL.Query().Get("image")
-	workdir := r.URL.Query().Get("workdir")
-	composeYAML := ""
-	trimmed := strings.TrimSpace(string(raw))
-	isJSON := strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "json") || strings.HasPrefix(trimmed, "{")
-	if len(trimmed) > 0 && isJSON {
-		if err := json.Unmarshal(raw, &body); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid json body: "+err.Error())
-			return
-		}
-		if body.Name != "" {
-			name = body.Name
-		}
-		if body.Image != "" {
-			image = body.Image
-		}
-		if body.Workdir != "" {
-			workdir = body.Workdir
-		}
-		composeYAML = body.Compose
-	}
-	name = strings.TrimSpace(name)
-	image = strings.TrimSpace(image)
-	workdir = strings.TrimSpace(workdir)
-	if name == "" {
-		writeErr(w, http.StatusBadRequest, "name is required (JSON body or query string)")
-		return
-	}
-	if !deployer.ValidServiceName(name) {
-		writeErr(w, http.StatusBadRequest, "invalid service name: must match ^[a-z0-9][a-z0-9_-]{0,31}$")
-		return
-	}
-	if image != "" && !deployer.ValidImageRef(image) {
-		writeErr(w, http.StatusBadRequest, "invalid image reference")
-		return
-	}
-	jobID, busy, err := s.dep.Deploy(name, image, composeYAML, workdir)
-	if err != nil {
-		if errors.Is(err, deployer.ErrDraining) {
-			writeErr(w, http.StatusServiceUnavailable, err.Error())
-			return
-		}
-		s.log.Warn("enqueue deploy rejected", "service", name, "err", err)
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if busy {
-		writeErr(w, http.StatusConflict, "a deployment is already in progress for service "+name)
-		return
-	}
-	writeJSON(w, http.StatusAccepted, map[string]any{
-		"job_id":  jobID,
-		"service": name,
-		"image":   image,
-		"status":  "queued",
-	})
 }
 
 func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
@@ -158,7 +85,119 @@ func (s *Server) handleActive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"active": jobs})
+	tasks, err := s.st.ActiveTasks()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"active": jobs, "tasks": tasks})
+}
+
+func (s *Server) handleUploadInit(w http.ResponseWriter, r *http.Request) {
+	if s.nc == nil {
+		writeErr(w, http.StatusServiceUnavailable, "nginx config manager is not configured")
+		return
+	}
+	if s.dep != nil && s.dep.Draining() {
+		writeErr(w, http.StatusServiceUnavailable, deployer.ErrDraining.Error())
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "read body: "+err.Error())
+		return
+	}
+	var meta bundle.Meta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid bundle-meta json: "+err.Error())
+		return
+	}
+	if err := meta.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.nc.ValidateMeta(meta); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.nc.SaveUploadMeta(meta); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"id": meta.ID, "kind": meta.Kind, "status": "pending-upload"})
+}
+
+func (s *Server) handleUploadPut(w http.ResponseWriter, r *http.Request) {
+	if s.nc == nil {
+		writeErr(w, http.StatusServiceUnavailable, "nginx config manager is not configured")
+		return
+	}
+	if s.dep != nil && s.dep.Draining() {
+		writeErr(w, http.StatusServiceUnavailable, deployer.ErrDraining.Error())
+		return
+	}
+	id := r.PathValue("id")
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<30)
+	meta, err := s.nc.VerifyUpload(id, r.Body)
+	if err != nil {
+		s.log.Warn("upload rejected", "id", id, "err", err)
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	taskID := bundle.NewID()
+	var kind string
+	var payload []byte
+	switch meta.Kind {
+	case "nginx":
+		kind = "nginx-apply"
+		payload, _ = json.Marshal(map[string]any{"id": id, "checks": r.URL.Query()["check"]})
+	case "deploy":
+		kind = "deploy"
+		payload, _ = json.Marshal(map[string]any{
+			"id":      id,
+			"service": meta.Deploy.Service,
+			"image":   meta.Deploy.Image,
+		})
+	default:
+		writeErr(w, http.StatusBadRequest, "unsupported bundle kind")
+		return
+	}
+	if err := s.st.CreateTask(taskID, kind, string(payload)); err != nil {
+		s.nc.DiscardUpload(id)
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.notify()
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"id":      id,
+		"task_id": taskID,
+		"kind":    kind,
+		"status":  "queued",
+	})
+}
+
+func (s *Server) handleTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	t, err := s.st.GetTask(id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if t == nil {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleTaskList(w http.ResponseWriter, r *http.Request) {
+	list, err := s.st.ListTasks(20)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tasks": list})
 }
 
 func (s *Server) handleNginxReload(w http.ResponseWriter, r *http.Request) {
@@ -171,59 +210,24 @@ func (s *Server) handleNginxReload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "reloaded"})
 }
 
-func (s *Server) handleSitePush(w http.ResponseWriter, r *http.Request) {
-	if s.sites == nil {
-		writeErr(w, http.StatusServiceUnavailable, "site manager is not configured")
+func (s *Server) handleNginxStatus(w http.ResponseWriter, r *http.Request) {
+	if s.nc == nil {
+		writeErr(w, http.StatusServiceUnavailable, "nginx config manager is not configured")
 		return
 	}
-	site := r.PathValue("site")
-	r.Body = http.MaxBytesReader(w, r.Body, 4<<30)
-	res, err := s.sites.Push(r.Context(), site, r.Body, r.URL.Query()["check"])
-	if err != nil {
-		s.log.Warn("site push rejected", "site", site, "err", err)
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleSiteRollback(w http.ResponseWriter, r *http.Request) {
-	if s.sites == nil {
-		writeErr(w, http.StatusServiceUnavailable, "site manager is not configured")
-		return
-	}
-	site := r.PathValue("site")
-	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
-	defer cancel()
-	res, err := s.sites.Rollback(ctx, site)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleSites(w http.ResponseWriter, r *http.Request) {
-	if s.sites == nil {
-		writeErr(w, http.StatusServiceUnavailable, "site manager is not configured")
-		return
-	}
-	list, err := s.sites.List()
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"sites": list})
+	st := s.nc.Status()
+	tasks, _ := s.st.ListTasks(10)
+	writeJSON(w, http.StatusOK, map[string]any{"active_id": st.ActiveID, "active_dir": st.ActiveDir, "tasks": tasks})
 }
 
 func (s *Server) handleSecretPut(w http.ResponseWriter, r *http.Request) {
-	if s.sites == nil {
-		writeErr(w, http.StatusServiceUnavailable, "site manager is not configured")
+	if s.nc == nil {
+		writeErr(w, http.StatusServiceUnavailable, "nginx config manager is not configured")
 		return
 	}
 	name := r.PathValue("name")
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
-	n, err := s.sites.PutSecret(name, r.Body)
+	n, err := s.nc.PutSecret(name, r.Body)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

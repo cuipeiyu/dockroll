@@ -15,26 +15,25 @@ docker_host: unix:///var/run/docker.sock
 port_pool: "30000-50000"
 
 nginx:
-  # auto: auto-detect; host / docker: external nginx; managed: dockroll runs the
-  # entry nginx in its own compose project (dockroll-nginx on the dockroll
-  # network, ports 80/443, stable includes + mounted sites/secrets)
+  # auto: use a host nginx when present, otherwise fail with a hint;
+  # host: drive the host nginx (pushes sync /etc/nginx, deploys write
+  # /etc/nginx/upstreams and reload); managed: dockroll runs its own nginx in
+  # compose project dockroll-nginx (network dockroll, ports 80/443), active
+  # config dir <root_dir>/<id> mounted at /etc/nginx:ro and secrets at
+  # /etc/nginx-secrets:ro; switching config recreates the container.
   mode: auto
   # Managed mode image; edit and restart dockroll to apply an update
   image: nginx:stable-alpine
-  # Site releases (conf/ + static/) live here; mounted at /etc/nginx/dockroll/sites
-  sites_dir: /var/lib/dockroll/sites
+  # Working directories for pushed nginx config trees (<root_dir>/<id>) and the
+  # generated nginx.conf/mime.types defaults
+  root_dir: /var/lib/dockroll/nginx
   # Secrets written by `dockroll nginx secret put` (0600); mounted read-only
   secrets_dir: /var/lib/dockroll/secrets
-  # Stable include file for the managed container (mounted at /etc/nginx/conf.d)
-  bootstrap_dir: /var/lib/dockroll/nginx/bootstrap
   http_port: 80
   https_port: 443
-  # nginx container name when mode is docker (required if several nginx containers exist)
-  # container: nginx
-  # Pick one when the nginx container is attached to several networks
-  # network: mynet
-  # Upstream conf directory (must be included inside nginx's http{})
-  upstream_dir: /etc/nginx/upstreams
+  # Managed container overrides (defaults: name dockroll-nginx, network dockroll)
+  # container: dockroll-nginx
+  # network: dockroll
   # Host mode only; tries "systemctl reload nginx" first, then falls back to "nginx -s reload"
   # reload_command: "systemctl reload nginx"
   # validate_command: "nginx -t"
