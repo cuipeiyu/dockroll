@@ -929,7 +929,11 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 		failNew(step, cause)
 	}
 
-	if old != nil {
+	// canarySeconds <= 0 means no weighted phase: route straight to the new slot.
+	// Keeping both slots in the upstream even briefly can break clients when
+	// index.html and the chunks it references are served by different slots.
+	useCanary := old != nil && canarySeconds > 0
+	if useCanary {
 		jl.step("canary routing: new=%s weight=%d, old=%s weight=%d", newRef.endpoint, weightNew, old.endpoint, weightOld)
 		if _, _, err := writeUpstream([]nginx.Server{
 			d.mkServer(newRef.endpoint, weightNew),
@@ -947,44 +951,43 @@ func (d *Deployer) runDeploy(jobID, name, image string) {
 	}
 
 	// Canary window: new weight >> old weight while both are in the upstream.
-	if old != nil {
-		if canary := time.Duration(canarySeconds) * time.Second; canary > 0 {
-			setStep("canary")
-			jl.step("canary window started: %s", canary)
-			deadline := time.Now().Add(canary)
-			for {
-				if !time.Now().Before(deadline) {
-					break
-				}
-				ins, err := d.dk.ContainerInspect(ctx, newRef.id)
-				if err != nil || !ins.State.Running {
-					cause := errors.New("new container exited during canary")
-					if err != nil {
-						cause = fmt.Errorf("inspect new container during canary: %w", err)
-					}
-					rollbackToOld("canary", cause)
-					return
-				}
-				if err := d.healthOnce(ctx, newRef.endpoint, healthPath); err != nil {
-					rollbackToOld("canary", fmt.Errorf("new container became unhealthy during canary: %w", err))
-					return
-				}
-				if oi, err := d.dk.ContainerInspect(ctx, old.id); err != nil || !oi.State.Running {
-					log.Warn("old container exited during canary, cutting over early")
-					jl.step("old container exited during canary; cutting over early")
-					break
-				}
-				sleep := 2 * time.Second
-				if rem := time.Until(deadline); rem < sleep {
-					sleep = rem
-				}
-				if sleep <= 0 {
-					break
-				}
-				time.Sleep(sleep)
+	if useCanary {
+		canary := time.Duration(canarySeconds) * time.Second
+		setStep("canary")
+		jl.step("canary window started: %s", canary)
+		deadline := time.Now().Add(canary)
+		for {
+			if !time.Now().Before(deadline) {
+				break
 			}
-			jl.step("canary window finished")
+			ins, err := d.dk.ContainerInspect(ctx, newRef.id)
+			if err != nil || !ins.State.Running {
+				cause := errors.New("new container exited during canary")
+				if err != nil {
+					cause = fmt.Errorf("inspect new container during canary: %w", err)
+				}
+				rollbackToOld("canary", cause)
+				return
+			}
+			if err := d.healthOnce(ctx, newRef.endpoint, healthPath); err != nil {
+				rollbackToOld("canary", fmt.Errorf("new container became unhealthy during canary: %w", err))
+				return
+			}
+			if oi, err := d.dk.ContainerInspect(ctx, old.id); err != nil || !oi.State.Running {
+				log.Warn("old container exited during canary, cutting over early")
+				jl.step("old container exited during canary; cutting over early")
+				break
+			}
+			sleep := 2 * time.Second
+			if rem := time.Until(deadline); rem < sleep {
+				sleep = rem
+			}
+			if sleep <= 0 {
+				break
+			}
+			time.Sleep(sleep)
 		}
+		jl.step("canary window finished")
 	}
 
 	setStep("cut over")

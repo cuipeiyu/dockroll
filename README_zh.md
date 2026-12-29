@@ -27,7 +27,7 @@ CI 与运维机只通过 SSH relay 调用 CLI，本机 CLI 走控制 socket。`d
 
 - **所有策略共用**：校验 compose（按服务落盘），拉取主服务镜像；镜像 ID 与 compose 哈希都未变则跳过；然后渲染 compose。
 - **`singleton`（默认）**：固定单一 slot/项目（`dockroll_<name>_singleton`）；`docker compose up -d --remove-orphans` 原地替换容器；轮询新主容器健康端点直到 2xx；写入单 server 的 nginx upstream，更新服务记录并清理旧镜像。旧容器先停、新容器后起，健康检查通过前有短暂空窗；失败时恢复上一份渲染的 compose，并把 upstream 刷新到实际容器。
-- **`bluegreen`**（`x-dockroll.strategy: bluegreen`）：分配新 slot（`port_pool` 空闲端口或短随机 id），启动并等待健康检查，把新 slot 加入 upstream（`weight_new` 对 `weight_old`），观察期内（`canary_seconds`）复查，不健康则销毁新 slot 并恢复旧 upstream；随后只保留新 slot、重载，销毁旧 slot 并清理旧镜像。
+- **`bluegreen`**（`x-dockroll.strategy: bluegreen`）：分配新 slot（`port_pool` 空闲端口或短随机 id），启动并等待健康检查，把新 slot 加入 upstream（`weight_new` 对 `weight_old`），观察期内（`canary_seconds`）复查，不健康则销毁新 slot 并恢复旧 upstream；随后只保留新 slot、重载，销毁旧 slot 并清理旧镜像。`canary_seconds: 0` 时完全跳过加权阶段：upstream 从仅旧 slot 直接切到仅新 slot。
 
 > 长连接（WebSocket、SSE）：重载不断开已有连接，权重只影响新连接。旧连接在停止时由应用自行优雅关闭（如发 WebSocket close 帧）让客户端重连到新 slot；`stop_timeout` 是硬上限。
 
@@ -254,7 +254,7 @@ dockroll version
 | `nginx.upstream_dir` | `/etc/nginx/upstreams` | upstream 目录，需被 nginx include |
 | `defaults.health_path` | `/healthz` | 健康检查路径 |
 | `defaults.container_port` | `0` | compose 无法推断目标端口时的兜底 |
-| `defaults.canary_seconds` | `120` | 观察期（0 则直接切换） |
+| `defaults.canary_seconds` | `120` | 观察期（0 跳过加权阶段，直接切换） |
 | `defaults.weight_new` / `weight_old` | `9` / `1` | 观察期权重 |
 | `defaults.stop_timeout` | `15` | `compose down` 的优雅停止等待秒数 |
 | `defaults.health_timeout` | `60` | 新容器健康检查超时 |

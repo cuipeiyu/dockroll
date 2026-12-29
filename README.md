@@ -27,7 +27,7 @@ A deploy request runs the strategy selected by `x-dockroll.strategy` (default `s
 
 - **All strategies**: validate the compose file (stored per service), pull the primary image, skip if image ID and compose hash already match the running container, then render the compose.
 - **`singleton` (default)**: one fixed slot/project (`dockroll_<name>_singleton`); `docker compose up -d --remove-orphans` replaces the container in place; poll the new primary container's health endpoint until 2xx; write a single-server nginx upstream, update the service record and prune the old image. The old container stops before the new one starts, so expect a short gap until healthy; on failure the previous rendered compose is restored and the upstream refreshed to match.
-- **`bluegreen`** (`x-dockroll.strategy: bluegreen`): allocate a new slot (a free port from `port_pool` or a short slot id), bring it up, wait healthy, add it to the upstream (`weight_new` vs `weight_old`), re-check during the `canary_seconds` window (tear the new slot down and restore the old upstream if unhealthy), cut over to the new slot only, `down` the old slot and prune its image.
+- **`bluegreen`** (`x-dockroll.strategy: bluegreen`): allocate a new slot (a free port from `port_pool` or a short slot id), bring it up, wait healthy, add it to the upstream (`weight_new` vs `weight_old`), re-check during the `canary_seconds` window (tear the new slot down and restore the old upstream if unhealthy), cut over to the new slot only, `down` the old slot and prune its image. With `canary_seconds: 0` the weighted phase is skipped entirely: the upstream goes straight from old-only to new-only.
 
 > Long-lived connections (WebSocket, SSE): a reload keeps established connections and weights only affect new ones. Close them in your app on stop (e.g. a WebSocket close frame) so clients reconnect to the new slot; `stop_timeout` is the hard limit.
 
@@ -254,7 +254,7 @@ The config file is optional (`/etc/dockroll/config.yaml`); built-in defaults app
 | `nginx.upstream_dir` | `/etc/nginx/upstreams` | Upstream conf dir, must be included by nginx |
 | `defaults.health_path` | `/healthz` | Health check path |
 | `defaults.container_port` | `0` | Fallback target port when compose does not resolve one |
-| `defaults.canary_seconds` | `120` | Canary window (0 cuts over immediately) |
+| `defaults.canary_seconds` | `120` | Canary window (0 skips the weighted phase, cuts over immediately) |
 | `defaults.weight_new` / `weight_old` | `9` / `1` | Weights during the window |
 | `defaults.stop_timeout` | `15` | Graceful stop timeout used for `compose down` |
 | `defaults.health_timeout` | `60` | Health check timeout for new containers |
