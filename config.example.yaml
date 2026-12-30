@@ -4,6 +4,9 @@
 # Listen address (loopback only; the TCP API has no authentication)
 listen: 127.0.0.1:7333
 
+# Unix socket for the local CLI and the SSH relay; "off" disables it
+control_socket: /run/dockroll/control.sock
+
 # SQLite database file; its directory also stores compose/ and slots/
 db_path: /var/lib/dockroll/dockroll.db
 
@@ -19,16 +22,14 @@ nginx:
   # host: drive the host nginx (pushes sync /etc/nginx, deploys write
   # /etc/nginx/upstreams and reload); managed: dockroll runs its own nginx in
   # compose project dockroll-nginx (network dockroll, ports 80/443), active
-  # config dir <root_dir>/<id> mounted at /etc/nginx:ro and secrets at
-  # /etc/nginx-secrets:ro; switching config recreates the container.
+  # config dir <root_dir>/<id> mounted at /etc/nginx:ro; switching config
+  # recreates the container.
   mode: auto
   # Managed mode image; edit and restart dockroll to apply an update
   image: nginx:stable-alpine
   # Working directories for pushed nginx config trees (<root_dir>/<id>) and the
   # generated nginx.conf/mime.types defaults
   root_dir: /var/lib/dockroll/nginx
-  # Secrets written by `dockroll nginx secret put` (0600); mounted read-only
-  secrets_dir: /var/lib/dockroll/secrets
   http_port: 80
   https_port: 443
   # Managed container overrides (defaults: name dockroll-nginx, network dockroll)
@@ -57,11 +58,12 @@ defaults:
 
 # Per-service overrides (optional; the service itself is defined by the compose
 # file sent with the deploy request, overrides win over x-dockroll in compose).
-services:
-  api:
-    container_port: 80
-    health_path: /healthz
-    # canary_seconds: 60
-    # weight_new: 19
-    # weight_old: 1
-    # stop_timeout: 20
+# Example only - NOT part of the defaults; uncomment to use:
+# services:
+#   api:
+#     container_port: 80
+#     health_path: /healthz
+#     # canary_seconds: 60
+#     # weight_new: 19
+#     # weight_old: 1
+#     # stop_timeout: 20

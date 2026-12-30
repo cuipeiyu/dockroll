@@ -54,6 +54,30 @@ func New(host string) (*Client, error) {
 
 func (c *Client) Host() string { return c.host }
 
+// WithHost returns a copy of the current process environment with DOCKER_HOST
+// set to the daemon's configured Docker host. Child `docker`/`docker compose`
+// processes inherit it, so the CLI talks to the same daemon the HTTP client
+// uses even when configured via --docker-host or config.yaml docker_host.
+func (c *Client) WithHost() []string { return EnvWithHost(c.host) }
+
+// EnvWithHost returns the current environment with DOCKER_HOST replaced by
+// host. A blank host returns the environment unchanged.
+func EnvWithHost(host string) []string {
+	env := os.Environ()
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return env
+	}
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "DOCKER_HOST=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "DOCKER_HOST="+host)
+}
+
 func apiError(method, path string, code int, body []byte) error {
 	var e struct {
 		Message string `json:"message"`

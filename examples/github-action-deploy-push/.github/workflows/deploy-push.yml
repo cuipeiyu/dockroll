@@ -1,0 +1,177 @@
+# Build the example web image, push it to GHCR, and deploy it with dockroll.
+#
+# Trigger: push to main touching app/**, Dockerfile, docker-compose.yml or
+# this workflow, or manual workflow_dispatch.
+# Requires: dockroll installed on the target host, a deploy key with a forced
+# command in ~dockroll/.ssh/authorized_keys:
+#   command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@dockroll
+#   and an nginx config that proxies the dockroll_web upstream.
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   DOCKROLL_SSH_HOST         target SSH destination, e.g. dockroll@prod (CLI --host)
+#   DOCKROLL_SSH_KEY          private key contents (no passphrase)
+# Optional secrets:
+#   DOCKROLL_SSH_KNOWN_HOSTS  ssh-keyscan output; when unset the CLI accepts the
+#                             host key on first connect (StrictHostKeyChecking=accept-new)
+# Optional workflow env:
+#   DOCKROLL_VERSION          dockroll release tag to install (default: latest)
+#
+# Workflow env set below:
+#   IMAGE    registry repository; the pushed tag is :<commit sha>, written into
+#            docker-compose.yml along with APP_VERSION and BUILD_TIME
+#
+# Registry auth uses the built-in GITHUB_TOKEN (packages: write), no secret
+# needed. Non-secret environment values live in docker-compose.yml; variables
+# injected into the container at runtime live in .env (env_file) and are staged
+# into the bundle with `dockroll deploy add ./docker-compose.yml ./.env`.
+#
+# Steps: checkout -> metadata -> docker build/push -> render compose ->
+# install CLI -> install SSH key -> deploy add (stage bundle) -> deploy push
+# (upload + verify, returns before deploy) -> poll nginx status.
+name: deploy-push
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "app/**"
+      - "Dockerfile"
+      - "docker-compose.yml"
+      - ".github/workflows/deploy-push.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/dockroll-deploy-push
+
+jobs:
+  deploy-push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set build metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          echo "version=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push image
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build -t "${IMAGE}:${{ github.sha }}" .
+          docker push "${IMAGE}:${{ github.sha }}"
+
+      - name: Render compose
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_TIME: ${{ steps.meta.outputs.build_time }}
+          IMAGE_REF: ${{ env.IMAGE }}:${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # deploy push has no --image flag: the image and the build identity
+          # live in the compose file that gets uploaded with the bundle.
+          # Rewrite them as literals so the compose file needs no ${VAR}.
+          awk -v img="${IMAGE_REF}" -v ver="${VERSION}" -v bt="${BUILD_TIME}" '
+            /^[[:space:]]*image:/ { print "    image: " img; next }
+            /^[[:space:]]*APP_VERSION:/ { print "      APP_VERSION: " ver; next }
+            /^[[:space:]]*BUILD_TIME:/ { print "      BUILD_TIME: " bt; next }
+            { print }
+          ' docker-compose.yml > docker-compose.rendered.yml
+          mv docker-compose.rendered.yml docker-compose.yml
+          cat docker-compose.yml
+
+      - name: Install dockroll CLI
+        env:
+          DOCKROLL_VERSION: latest
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m)"
+          case "${arch}" in
+            x86_64) arch=amd64 ;;
+            aarch64 | arm64) arch=arm64 ;;
+            *) echo "unsupported architecture: ${arch}" >&2; exit 1 ;;
+          esac
+          asset="dockroll-${os}-${arch}"
+          if [ "${DOCKROLL_VERSION}" = "latest" ]; then
+            base="https://github.com/cuipeiyu/dockroll/releases/latest/download"
+          else
+            base="https://github.com/cuipeiyu/dockroll/releases/download/${DOCKROLL_VERSION}"
+          fi
+          curl -fsSL "${base}/${asset}" -o /usr/local/bin/dockroll
+          chmod +x /usr/local/bin/dockroll
+          dockroll version
+
+      - name: Install SSH key
+        env:
+          DOCKROLL_SSH_KEY: ${{ secrets.DOCKROLL_SSH_KEY }}
+          DOCKROLL_SSH_KNOWN_HOSTS: ${{ secrets.DOCKROLL_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${DOCKROLL_SSH_KEY}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          if [ -n "${DOCKROLL_SSH_KNOWN_HOSTS}" ]; then
+            printf '%s\n' "${DOCKROLL_SSH_KNOWN_HOSTS}" > ~/.ssh/known_hosts
+          fi
+
+      - name: Push deploy bundle
+        env:
+          DOCKROLL_SSH_HOST: ${{ secrets.DOCKROLL_SSH_HOST }}
+        run: |
+          set -euo pipefail
+          # Extra files referenced by the compose (env_file: .env) must be
+          # staged in the same bundle, or `docker compose up` on the daemon
+          # cannot find them. The push ends once the upload is verified and the
+          # deploy task is queued; service name and image come from compose.
+          dockroll deploy add ./docker-compose.yml ./.env
+          # The push prints the bundle id (sha1:<40 hex>) once verification
+          # succeeded; the queued deploy task carries that id in its payload.
+          dockroll deploy push > bundle-id.txt
+          cat bundle-id.txt
+
+      - name: Wait for deployment task (optional)
+        env:
+          DOCKROLL_SSH_HOST: ${{ secrets.DOCKROLL_SSH_HOST }}
+        run: |
+          set -euo pipefail
+          # OPTIONAL observation step. `deploy push` already finished when the
+          # upload was verified and the deploy task was queued; deployment
+          # runs asynchronously on the daemon and is NOT part of the push.
+          # This step only reports the outcome in CI (and fails the job if the
+          # deploy failed); delete it if you do not want CI to wait for it.
+          # The newest deploy task is the one this push queued; follow it via
+          # `nginx status --json` (lists the most recent tasks, newest first).
+          bundle_id="$(cat bundle-id.txt)"
+          for i in $(seq 1 180); do
+            out="$(dockroll nginx status --json)"
+            latest="$(printf '%s' "${out}" | jq -c --arg id "${bundle_id}" '[.tasks[] | select(.kind == "deploy" and (.payload // "" | contains($id)))][0]')"
+            if [ -z "${latest}" ] || [ "${latest}" = "null" ]; then
+              sleep 2
+              continue
+            fi
+            status="$(printf '%s' "${latest}" | jq -r '.status')"
+            step="$(printf '%s' "${latest}" | jq -r '.step // ""')"
+            echo "deploy: status=${status} step=${step}"
+            case "${status}" in
+              succeeded)
+                job="$(printf '%s' "${latest}" | jq -r '.result // empty')"
+                [ -n "${job}" ] && dockroll job "${job}" || true
+                exit 0
+                ;;
+              failed)
+                printf '%s\n' "${latest}"
+                exit 1
+                ;;
+            esac
+            sleep 2
+          done
+          echo "deploy task did not finish in time" >&2
+          exit 1

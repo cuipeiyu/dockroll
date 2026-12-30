@@ -5,6 +5,18 @@
 //   - bluegreen: pull the image, start a new slot next to the old one, wait
 //     healthy, weight traffic towards it for a canary window, cut over, then
 //     tear down the old slot and prune the old image.
+//
+// Development notes:
+//   - The service name does not come from the request: it is the primary
+//     service resolved from the compose file (single service, or
+//     x-dockroll.service when several).
+//   - Upstream writes go through internal/nginx and touch only the server
+//     lines between the dockroll markers; everything else stays byte for byte.
+//   - Rollback here means the automatic failure path during a deploy/canary
+//     window (restore the previous upstream/service record). There is no
+//     user-facing rollback command: to go back, deploy the previous image tag.
+//   - Rollout state (slot dirs, rendered compose, logs) lives under the data
+//     dir; see the slot layout docs in README/AGENTS.
 package deployer
 
 import (
@@ -84,9 +96,15 @@ type Deployer struct {
 	dataDir string // holds compose/ (stored sources) and slots/<name>-<slot>/ (rendered compose + logs)
 }
 
-// CheckCompose verifies that the docker compose CLI is available.
-func CheckCompose(ctx context.Context) error {
-	out, err := exec.CommandContext(ctx, "docker", "compose", "version").CombinedOutput()
+// CheckCompose verifies that the docker compose CLI is available. env is the
+// child process environment (DOCKER_HOST must point at the same daemon the
+// HTTP client uses); nil inherits the current environment.
+func CheckCompose(ctx context.Context, env []string) error {
+	cmd := exec.CommandContext(ctx, "docker", "compose", "version")
+	if env != nil {
+		cmd.Env = env
+	}
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("docker compose CLI not available (install the Docker Compose plugin): %v: %s",
 			err, strings.TrimSpace(string(out)))
@@ -426,6 +444,9 @@ func (d *Deployer) runCompose(ctx context.Context, args ...string) (string, erro
 	jl := jobLogFrom(ctx)
 	jl.op("$ docker compose %s", shellJoin(args))
 	cmd := exec.CommandContext(cctx, "docker", append([]string{"compose"}, args...)...)
+	if d.dk != nil {
+		cmd.Env = d.dk.WithHost()
+	}
 	out, err := cmd.CombinedOutput()
 	full := strings.TrimRight(string(out), "\r\n")
 	msg := strings.TrimSpace(full)
@@ -1326,6 +1347,29 @@ func (d *Deployer) Reconcile(ctx context.Context) {
 			_ = d.dk.ContainerStop(cctx, id, 5)
 			_ = d.dk.ContainerRemove(cctx, id, true)
 			cancel()
+		}
+		if cur == nil {
+			// The service has no current container (removed externally or a
+			// crash left only stale state). Leave the upstream file alone when
+			// there never was routing, but clear the server lines of an
+			// existing one so nginx stops probing a dead endpoint forever.
+			if _, serr := os.Stat(d.ng.UpstreamPath(s.Name)); serr == nil {
+				_ = d.ng.WithLock(func() error {
+					content := d.ng.RenderUpstream(s.Name, nil, d.cfg.Defaults.Keepalive)
+					_, _, changed, werr := d.ng.WriteUpstream(s.Name, content)
+					if werr != nil {
+						d.log.Warn("reconcile: clear upstream failed", "service", s.Name, "err", werr)
+						return nil
+					}
+					if changed {
+						if rerr := d.ng.Reload(ctx); rerr != nil {
+							d.log.Warn("reconcile: nginx reload failed", "service", s.Name, "err", rerr)
+						}
+					}
+					return nil
+				})
+			}
+			continue
 		}
 		if cur != nil && cur.endpoint != "" {
 			// Always reconcile the upstream against the current address scheme:

@@ -1,0 +1,119 @@
+# Push the nginx config tree in ./nginx to a remote dockroll daemon.
+#
+# Trigger: push to main touching nginx/**, or manual workflow_dispatch.
+# Requires: dockroll installed on the target host and a deploy key with a
+# forced command in ~dockroll/.ssh/authorized_keys:
+#   command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@dockroll
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   DOCKROLL_SSH_HOST         target SSH destination, e.g. dockroll@prod (CLI --host)
+#   DOCKROLL_SSH_KEY          private key contents (no passphrase)
+# Optional secrets:
+#   DOCKROLL_SSH_KNOWN_HOSTS  ssh-keyscan output; when unset the CLI accepts the
+#                             host key on first connect (StrictHostKeyChecking=accept-new)
+# Optional workflow env:
+#   DOCKROLL_VERSION          dockroll release tag to install (default: latest)
+#
+# The CLI reads DOCKROLL_SSH_HOST when --host is not passed; the key is written
+# to ~/.ssh/id_ed25519 because the CLI invokes plain `ssh`.
+#
+# Steps: install CLI -> install SSH key -> nginx add (stage bundle) ->
+# nginx push (upload + verify, returns before apply) -> poll nginx status.
+name: nginx-push
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "nginx/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nginx-push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install dockroll CLI
+        env:
+          DOCKROLL_VERSION: latest
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m)"
+          case "${arch}" in
+            x86_64) arch=amd64 ;;
+            aarch64 | arm64) arch=arm64 ;;
+            *) echo "unsupported architecture: ${arch}" >&2; exit 1 ;;
+          esac
+          asset="dockroll-${os}-${arch}"
+          if [ "${DOCKROLL_VERSION}" = "latest" ]; then
+            base="https://github.com/cuipeiyu/dockroll/releases/latest/download"
+          else
+            base="https://github.com/cuipeiyu/dockroll/releases/download/${DOCKROLL_VERSION}"
+          fi
+          curl -fsSL "${base}/${asset}" -o /usr/local/bin/dockroll
+          chmod +x /usr/local/bin/dockroll
+          dockroll version
+
+      - name: Install SSH key
+        env:
+          DOCKROLL_SSH_KEY: ${{ secrets.DOCKROLL_SSH_KEY }}
+          DOCKROLL_SSH_KNOWN_HOSTS: ${{ secrets.DOCKROLL_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          # ssh defaults to ~/.ssh/id_ed25519 (or id_rsa); write the deploy key
+          # there so the CLI's `ssh` invocation picks it up.
+          printf '%s\n' "${DOCKROLL_SSH_KEY}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          if [ -n "${DOCKROLL_SSH_KNOWN_HOSTS}" ]; then
+            printf '%s\n' "${DOCKROLL_SSH_KNOWN_HOSTS}" > ~/.ssh/known_hosts
+          fi
+
+      - name: Push nginx config
+        env:
+          DOCKROLL_SSH_HOST: ${{ secrets.DOCKROLL_SSH_HOST }}
+        run: |
+          set -euo pipefail
+          dockroll nginx add ./nginx/conf.d ./nginx/upstreams
+          # The push prints the bundle id (sha1:<40 hex>) once verification
+          # succeeded; the async apply task carries that id in its payload.
+          dockroll nginx push > bundle-id.txt
+          cat bundle-id.txt
+
+      - name: Wait for nginx apply (optional)
+        env:
+          DOCKROLL_SSH_HOST: ${{ secrets.DOCKROLL_SSH_HOST }}
+        run: |
+          set -euo pipefail
+          # OPTIONAL observation step. `nginx push` already finished when the
+          # upload was verified; the apply task runs asynchronously on the
+          # daemon and is NOT part of the push. This step only reports the
+          # outcome in CI (and fails the job if the apply failed); delete it
+          # if you do not want CI to wait for the apply.
+          bundle_id="$(cat bundle-id.txt)"
+          for i in $(seq 1 60); do
+            out="$(dockroll nginx status --json)"
+            latest="$(printf '%s' "${out}" | jq -c --arg id "${bundle_id}" '[.tasks[] | select(.kind == "nginx-apply" and (.payload // "" | contains($id)))][0]')"
+            if [ -z "${latest}" ] || [ "${latest}" = "null" ]; then
+              sleep 2
+              continue
+            fi
+            status="$(printf '%s' "${latest}" | jq -r '.status')"
+            echo "nginx-apply: status=${status} step=$(printf '%s' "${latest}" | jq -r '.step // ""')"
+            case "${status}" in
+              succeeded) exit 0 ;;
+              failed)
+                printf '%s\n' "${latest}"
+                exit 1
+                ;;
+            esac
+            sleep 2
+          done
+          echo "nginx apply did not finish in time" >&2
+          exit 1

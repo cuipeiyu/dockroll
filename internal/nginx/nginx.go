@@ -1,5 +1,16 @@
 // Package nginx detects how nginx is deployed (host process or docker
 // container) and controls its upstream config files and reload.
+//
+// Development notes:
+//   - Upstream files are owned per service; only the lines between the
+//     dockroll:begin/end server markers belong to dockroll. Never rewrite the
+//     rest of the file: user directives (keepalive, extra servers, comments)
+//     must survive every deploy byte for byte.
+//   - Missing upstream blocks or markers are inserted layer by layer; any
+//     malformed or duplicate marker is an error, not something to paper over.
+//   - Address scheme depends on the mode: host mode publishes on
+//     127.0.0.1:<port_pool>, managed mode addresses the container IP on the
+//     dockroll network.
 package nginx
 
 import (
@@ -454,13 +465,7 @@ func (m *Manager) RenderUpstream(service string, servers []Server, keepalive int
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "upstream %s {\n", name)
 	fmt.Fprintf(&b, "    %s%s\n", markerBeginPrefix, name)
-	for _, s := range servers {
-		fmt.Fprintf(&b, "    server %s", s.Addr)
-		if s.Weight > 0 {
-			fmt.Fprintf(&b, " weight=%d", s.Weight)
-		}
-		fmt.Fprintf(&b, " max_fails=%d fail_timeout=%ds;\n", s.MaxFails, s.FailTimeout)
-	}
+	b.Write(RenderServerLines(servers))
 	fmt.Fprintf(&b, "    %s%s\n", markerEndPrefix, name)
 	if keepalive > 0 {
 		fmt.Fprintf(&b, "    keepalive %d;\n", keepalive)

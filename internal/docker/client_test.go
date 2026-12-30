@@ -2,6 +2,7 @@ package docker
 
 import (
 	"encoding/binary"
+	"strings"
 	"testing"
 )
 
@@ -29,5 +30,22 @@ func TestDemux(t *testing.T) {
 	copy(frame[8:], payload)
 	if got := demux(frame); got != string(payload) {
 		t.Fatalf("demux = %q", got)
+	}
+}
+
+func TestWithHostOverridesDockerHost(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "unix:///wrong.sock")
+	c, err := New("unix:///Users/me/.docker/run/docker.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, kv := range c.WithHost() {
+		if strings.HasPrefix(kv, "DOCKER_HOST=") {
+			got = append(got, kv)
+		}
+	}
+	if len(got) != 1 || got[0] != "DOCKER_HOST=unix:///Users/me/.docker/run/docker.sock" {
+		t.Fatalf("DOCKER_HOST entries = %v", got)
 	}
 }

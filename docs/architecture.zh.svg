@@ -36,7 +36,7 @@
   <text class="nb" x="1086" y="98" text-anchor="middle">站点配置 CI</text>
   <line class="edge" x1="1086" y1="116" x2="1086" y2="161" marker-end="url(#arrow)"/>
   <text class="lbl" x="1098" y="134">dockroll nginx push</text>
-  <text class="lbl" x="1098" y="149">conf/ + static/</text>
+  <text class="lbl" x="1098" y="149">conf.d/ + upstreams/</text>
   <rect class="box" x="956" y="162" width="260" height="46" rx="8"/>
   <text class="nb" x="1086" y="190" text-anchor="middle">dockroll CLI</text>
 

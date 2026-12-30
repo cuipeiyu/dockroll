@@ -2,20 +2,41 @@
 // bundles. Each accepted push gets a working directory under nginx.root_dir.
 // In managed mode the active directory is mounted at /etc/nginx in the
 // dockroll-managed container; in host mode its contents are synced over the
-// host /etc/nginx directory and the host nginx is reloaded. There is no release
-// history or rollback: the previous directory is deleted after a successful
-// switch.
+// host /etc/nginx directory and the host nginx is reloaded.
+//
+// There is no release history and no rollback command: the previous directory
+// is deleted after a successful switch, and failures restore the previous
+// config in place.
+//
+// Development notes:
+//   - Upstream files: only the server lines between the dockroll:begin/end
+//     markers are owned by dockroll. Everything outside the markers (upstream
+//     header, keepalive, user server lines) must be preserved byte for byte.
+//   - A bundle id is the archive digest ("sha1:<40 hex>"); VerifyUpload checks
+//     the archive against the digest selected by the id prefix. Legacy random
+//     ids carry no digest and skip that check.
+//   - The colon in a digest id never reaches an on-disk path: directory and
+//     metadata names replace it with "-" (idDir / idFromDir), because a colon
+//     breaks docker's "-v host:container" bind-mount parsing.
+//   - BundlePresent + ReuseExisting implement the skip-upload path: if the
+//     daemon already holds the bundle directory, the upload is skipped and
+//     the per-bundle markers are reset so the next step (nginx apply or deploy
+//     queue) runs again.
+//   - All top-level directories are copied verbatim except the top-level
+//     upstreams/ seed directory, which is regenerated on every push.
 package nginxconf
 
 import (
 	"context"
-	"crypto/tls"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +47,7 @@ import (
 
 	"github.com/cuipeiyu/dockroll/internal/bundle"
 	"github.com/cuipeiyu/dockroll/internal/config"
+	"github.com/cuipeiyu/dockroll/internal/docker"
 	"github.com/cuipeiyu/dockroll/internal/nginx"
 )
 
@@ -33,9 +55,8 @@ import (
 const HostConfDir = "/etc/nginx"
 
 var (
-	serviceRe        = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
-	referencedUpRe   = regexp.MustCompile(`dockroll_[a-z0-9_]+`)
-	reservedTopLevel = map[string]bool{"secrets": true}
+	serviceRe      = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	referencedUpRe = regexp.MustCompile(`dockroll_[a-z0-9_]+`)
 )
 
 // LiveServersFn returns the currently routed servers of a service.
@@ -43,21 +64,23 @@ type LiveServersFn func(ctx context.Context, service string) ([]nginx.Server, bo
 
 // Result reports the outcome of an applied nginx config push.
 type Result struct {
-	ID       string   `json:"id"`
-	ActiveID string   `json:"active_id"`
-	Checks   []string `json:"checks,omitempty"`
+	ID       string `json:"id"`
+	ActiveID string `json:"active_id"`
 }
 
 type Options struct {
-	DataDir      string
-	RootDir      string
-	UploadsDir   string
-	SecretsDir   string
-	Image        string
-	Keepalive    int
-	MaxFails     int
-	FailTimeout  int
-	Nginx        config.Nginx
+	DataDir     string
+	RootDir     string
+	UploadsDir  string
+	Image       string
+	Keepalive   int
+	MaxFails    int
+	FailTimeout int
+	Nginx       config.Nginx
+	// DockerHost is the Docker endpoint the daemon is configured to use; it
+	// is exported to `docker run ... nginx -t` so the validation container
+	// talks to the same daemon as the HTTP client.
+	DockerHost   string
 	Log          *slog.Logger
 	LiveServers  LiveServersFn
 	ServiceNames func(ctx context.Context) []string
@@ -65,8 +88,6 @@ type Options struct {
 	ValidateDir func(ctx context.Context, dir string) error
 	SwitchDir   func(ctx context.Context, dir string) error
 	ReloadNginx func(ctx context.Context) error
-	CheckClient *http.Client
-	CheckRetry  time.Duration
 	WaitUp      func(ctx context.Context) error
 }
 
@@ -74,13 +95,13 @@ type Manager struct {
 	dataDir    string
 	rootDir    string
 	uploadsDir string
-	secretsDir string
 	stateDir   string
 	image      string
 	keepalive  int
 	maxFails   int
 	failout    int
 	nc         config.Nginx
+	dockerHost string
 	log        *slog.Logger
 
 	hostMode     bool
@@ -92,8 +113,6 @@ type Manager struct {
 	switchDir   func(ctx context.Context, dir string) error
 	reloadNginx func(ctx context.Context) error
 	waitUp      func(ctx context.Context) error
-	checkClient *http.Client
-	checkRetry  time.Duration
 }
 
 func New(opt Options) *Manager {
@@ -105,30 +124,19 @@ func New(opt Options) *Manager {
 		dataDir:      opt.DataDir,
 		rootDir:      opt.RootDir,
 		uploadsDir:   opt.UploadsDir,
-		secretsDir:   opt.SecretsDir,
 		stateDir:     filepath.Join(opt.DataDir, "state"),
 		image:        opt.Image,
 		keepalive:    opt.Keepalive,
 		maxFails:     opt.MaxFails,
 		failout:      opt.FailTimeout,
 		nc:           opt.Nginx,
+		dockerHost:   opt.DockerHost,
 		log:          log,
 		hostMode:     strings.EqualFold(strings.TrimSpace(opt.Nginx.Mode), "host"),
 		hostConfDir:  HostConfDir,
 		liveServers:  opt.LiveServers,
 		serviceNames: opt.ServiceNames,
 		reloadNginx:  opt.ReloadNginx,
-		checkClient:  opt.CheckClient,
-		checkRetry:   opt.CheckRetry,
-	}
-	if m.checkClient == nil {
-		m.checkClient = &http.Client{
-			Timeout:   10 * time.Second,
-			Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
-		}
-	}
-	if m.checkRetry <= 0 {
-		m.checkRetry = 8 * time.Second
 	}
 	m.validateDir = opt.ValidateDir
 	if m.validateDir == nil {
@@ -140,7 +148,7 @@ func New(opt Options) *Manager {
 			m.switchDir = m.switchHost
 		} else {
 			m.switchDir = func(ctx context.Context, dir string) error {
-				return nginx.SwitchManaged(ctx, m.nc, m.dataDir, dir)
+				return nginx.SwitchManaged(ctx, m.nc, m.dataDir, dir, m.dockerHost)
 			}
 		}
 	}
@@ -167,21 +175,55 @@ func (m *Manager) SetSwitchDir(fn func(ctx context.Context, dir string) error) {
 
 // Root returns the root directory holding per-push working directories.
 func (m *Manager) Root() string       { return m.rootDir }
-func (m *Manager) SecretsDir() string { return m.secretsDir }
 func (m *Manager) UploadsDir() string { return m.uploadsDir }
 
 func (m *Manager) statePath() string { return filepath.Join(m.stateDir, "nginx-active") }
 func (m *Manager) metaDir() string   { return filepath.Join(m.uploadsDir, ".meta") }
 
+// idDir is the filesystem-safe directory name of a bundle id. Digest ids
+// carry an algorithm prefix ("sha1:<hex>"); a colon in a path is both illegal
+// on some filesystems and breaks docker's "-v host:container" bind-mount
+// parsing, so the colon is replaced with "-" for on-disk names. The id itself
+// (the API/CLI identity) keeps the colon.
+func idDir(id string) string {
+	return strings.ReplaceAll(id, ":", "-")
+}
+
+// idFromDir reverses idDir: it returns the bundle id an on-disk name belongs
+// to. Legacy ids without a digest prefix are returned unchanged; names that
+// are not valid bundle ids are rejected.
+func idFromDir(name string) (string, bool) {
+	if i := strings.Index(name, "-"); i > 0 {
+		switch name[:i] {
+		case "sha1", "sha256":
+			// On-disk names of digest ids carry a dash where the id has its
+			// colon; undo that before validating. Anything else is a legacy
+			// id and must not be remapped.
+			id := name[:i] + ":" + name[i+1:]
+			if bundle.ValidID(id) {
+				return id, true
+			}
+		}
+	}
+	if bundle.ValidID(name) {
+		return name, true
+	}
+	return "", false
+}
+
 // UploadDir returns the raw upload directory for a bundle id.
-func (m *Manager) UploadDir(id string) string { return filepath.Join(m.uploadsDir, id) }
+func (m *Manager) UploadDir(id string) string { return filepath.Join(m.uploadsDir, idDir(id)) }
 
 // MetaPath returns where the bundle-meta of an upload is stored (outside the
 // raw upload directory).
-func (m *Manager) MetaPath(id string) string { return filepath.Join(m.metaDir(), id+".json") }
+func (m *Manager) MetaPath(id string) string { return filepath.Join(m.metaDir(), idDir(id)+".json") }
 
 func (m *Manager) verifiedPath(id string) string {
-	return filepath.Join(m.metaDir(), id+".verified")
+	return filepath.Join(m.metaDir(), idDir(id)+".verified")
+}
+
+func (m *Manager) queuedPath(id string) string {
+	return filepath.Join(m.metaDir(), idDir(id)+".queued")
 }
 
 func (m *Manager) ActiveID() string {
@@ -197,7 +239,7 @@ func (m *Manager) ActiveDir() string {
 	if id == "" {
 		return ""
 	}
-	return filepath.Join(m.rootDir, id)
+	return filepath.Join(m.rootDir, idDir(id))
 }
 
 // ActiveUpstreamDir is the upstream directory of the active config tree. It is
@@ -227,13 +269,10 @@ func (m *Manager) setActive(id string) error {
 // mime.types, empty upstreams) is created so the managed container can boot
 // before the first push.
 func (m *Manager) Init(ctx context.Context) error {
-	for _, d := range []string{m.rootDir, m.uploadsDir, m.metaDir(), m.secretsDir, m.stateDir} {
+	for _, d := range []string{m.rootDir, m.uploadsDir, m.metaDir(), m.stateDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return err
 		}
-	}
-	if err := os.Chmod(m.secretsDir, 0o700); err != nil {
-		return err
 	}
 	if m.hostMode {
 		// Host mode never writes /etc/nginx on daemon start; the first push
@@ -241,8 +280,8 @@ func (m *Manager) Init(ctx context.Context) error {
 		return nil
 	}
 	if id := m.ActiveID(); id != "" {
-		if _, err := os.Stat(filepath.Join(m.rootDir, id)); err == nil {
-			return os.MkdirAll(filepath.Join(m.rootDir, id, "upstreams"), 0o755)
+		if _, err := os.Stat(filepath.Join(m.rootDir, idDir(id))); err == nil {
+			return os.MkdirAll(filepath.Join(m.rootDir, idDir(id), "upstreams"), 0o755)
 		}
 	}
 	const initial = "initial"
@@ -273,9 +312,9 @@ func (m *Manager) ValidateMeta(meta bundle.Meta) error {
 
 func (m *Manager) validateMetaRules(meta bundle.Meta) error {
 	if meta.Kind == "deploy" {
-		if meta.Deploy == nil || strings.TrimSpace(meta.Deploy.Service) == "" {
-			return errors.New("deploy bundle requires service name")
-		}
+		// The service name is derived from the compose file on the daemon
+		// side (single service, or x-dockroll.service when several); a deploy
+		// bundle only has to carry a compose file.
 		for _, f := range meta.Files {
 			if f.Path == "docker-compose.yml" || f.Path == "compose.yml" {
 				return nil
@@ -288,10 +327,6 @@ func (m *Manager) validateMetaRules(meta bundle.Meta) error {
 	}
 	hasConf := false
 	for _, f := range meta.Files {
-		top := strings.SplitN(f.Path, "/", 2)[0]
-		if reservedTopLevel[top] {
-			return fmt.Errorf("bundle path %q is reserved (secrets are managed via dockroll nginx secret put)", f.Path)
-		}
 		if f.Path == "nginx.conf" {
 			hasConf = true
 		}
@@ -308,6 +343,52 @@ func (m *Manager) validateMetaRules(meta bundle.Meta) error {
 			if !strings.Contains(f.Path, "/") && strings.HasSuffix(f.Path, ".conf") {
 				return fmt.Errorf("bundle has %q but no nginx.conf: put server configs under conf.d/*.conf or provide your own nginx.conf", f.Path)
 			}
+		}
+	}
+	return nil
+}
+
+// BundlePresent reports whether the daemon already holds the uploaded
+// content for this bundle id (i.e. the same archive was uploaded before).
+// The upload directory must exist and be non-empty; the metadata file may be
+// absent (deploy bundles drop their meta after the deploy finishes while the
+// directory remains the service workdir).
+func (m *Manager) BundlePresent(id string) bool {
+	if !bundle.ValidID(id) {
+		return false
+	}
+	dir := m.UploadDir(id)
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) == 0 {
+		return false
+	}
+	return true
+}
+
+// ReuseExisting resets a bundle that is already present on disk so it can be
+// processed again without re-uploading: it stores the incoming meta (without
+// touching the uploaded content) and clears the per-bundle apply markers.
+// For nginx bundles the bundle is marked verified so the background scanner
+// queues a fresh nginx-apply task; deploy bundles are queued by the server.
+func (m *Manager) ReuseExisting(meta bundle.Meta) error {
+	if err := m.validateMetaRules(meta); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(m.metaDir(), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(m.MetaPath(meta.ID), data, 0o644); err != nil {
+		return err
+	}
+	_ = os.Remove(m.queuedPath(meta.ID))
+	_ = os.Remove(m.verifiedPath(meta.ID))
+	if meta.Kind == "nginx" {
+		if err := m.MarkVerified(meta.ID); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -356,12 +437,29 @@ func (m *Manager) loadUploadMeta(id string) (bundle.Meta, error) {
 }
 
 // VerifyUpload extracts the uploaded archive into uploads/<id> and verifies
-// every file against the stored bundle-meta. The raw upload directory is never
-// modified by the daemon afterwards.
+// every file against the stored bundle-meta. When the id carries an algorithm
+// prefix (sha1:<hex>, sha256:<hex>) the archive bytes are also verified with
+// that digest (see bundle.VerifyArchiveDigest). The raw upload directory is
+// never modified by the daemon afterwards.
 func (m *Manager) VerifyUpload(id string, body io.Reader) (bundle.Meta, error) {
 	meta, err := m.loadUploadMeta(id)
 	if err != nil {
 		return meta, err
+	}
+	scheme, want, derr := bundle.DigestScheme(id)
+	if derr != nil {
+		return meta, derr
+	}
+	var h hash.Hash
+	switch scheme {
+	case "sha1":
+		h = sha1.New()
+	case "sha256":
+		h = sha256.New()
+	}
+	var stream io.Reader = body
+	if h != nil {
+		stream = io.TeeReader(body, h)
 	}
 	dir := m.UploadDir(id)
 	if err := os.RemoveAll(dir); err != nil {
@@ -370,9 +468,18 @@ func (m *Manager) VerifyUpload(id string, body io.Reader) (bundle.Meta, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return meta, err
 	}
-	if err := bundle.ExtractAndVerify(meta, body, dir); err != nil {
+	if err := bundle.ExtractAndVerify(meta, stream, dir); err != nil {
 		_ = os.RemoveAll(dir)
 		return meta, err
+	}
+	if h != nil {
+		// Drain any trailing bytes (gzip trailer/padding) so the digest covers
+		// the whole archive, not only what the tar reader consumed.
+		_, _ = io.Copy(io.Discard, stream)
+		if got := hex.EncodeToString(h.Sum(nil)); got != want {
+			_ = os.RemoveAll(dir)
+			return meta, fmt.Errorf("archive %s digest mismatch: id says %s, archive is %s", scheme, want, got)
+		}
 	}
 	if err := os.WriteFile(m.verifiedPath(id), []byte("ok\n"), 0o644); err != nil {
 		return meta, err
@@ -385,7 +492,7 @@ func (m *Manager) MarkVerified(id string) error {
 }
 
 // ApplyUpload runs the (async) apply task after the upload was verified.
-func (m *Manager) ApplyUpload(ctx context.Context, id string, checks []string) (*Result, error) {
+func (m *Manager) ApplyUpload(ctx context.Context, id string) (*Result, error) {
 	if _, err := os.Stat(m.verifiedPath(id)); err != nil {
 		return nil, fmt.Errorf("bundle %s is not verified", id)
 	}
@@ -400,7 +507,7 @@ func (m *Manager) ApplyUpload(ctx context.Context, id string, checks []string) (
 		return nil, err
 	}
 	uploadDir := m.UploadDir(id)
-	targetDir := filepath.Join(m.rootDir, id)
+	targetDir := filepath.Join(m.rootDir, idDir(id))
 	if err := os.RemoveAll(targetDir); err != nil {
 		return nil, err
 	}
@@ -482,32 +589,22 @@ func (m *Manager) ApplyUpload(ctx context.Context, id string, checks []string) (
 			return nil, fmt.Errorf("nginx container did not come up with config %s: %w; reverted to %q", id, err, oldID)
 		}
 	}
-	for _, u := range checks {
-		if err := m.runCheckWithRetry(ctx, u); err != nil {
-			if rerr := revert(); rerr != nil {
-				cleanupTarget = false
-				return nil, fmt.Errorf("health check %s failed: %w; reverting to %q also failed (%v); candidate kept at %s",
-					u, err, oldID, rerr, targetDir)
-			}
-			return nil, fmt.Errorf("health check %s failed: %w; reverted to %q", u, err, oldID)
-		}
-	}
 	if err := m.setActive(id); err != nil {
 		return nil, err
 	}
 	cleanupTarget = false
 	if oldID != "" && oldID != id {
-		_ = os.RemoveAll(filepath.Join(m.rootDir, oldID))
+		_ = os.RemoveAll(filepath.Join(m.rootDir, idDir(oldID)))
 	}
 	_ = os.RemoveAll(uploadDir)
 	_ = os.Remove(m.MetaPath(id))
 	_ = os.Remove(m.verifiedPath(id))
-	return &Result{ID: id, ActiveID: id, Checks: checks}, nil
+	_ = os.Remove(m.queuedPath(id))
+	return &Result{ID: id, ActiveID: id}, nil
 }
 
 // copyConfigTree copies uploaded regular files into the working directory,
-// skipping the top-level upstreams seeds directory (generated fresh) and any
-// reserved directories.
+// skipping the top-level upstreams seeds directory (generated fresh).
 func copyConfigTree(src, dst string) error {
 	return filepath.WalkDir(src, func(cur string, d os.DirEntry, werr error) error {
 		if werr != nil {
@@ -521,7 +618,7 @@ func copyConfigTree(src, dst string) error {
 			return nil
 		}
 		top := strings.Split(filepath.ToSlash(rel), "/")[0]
-		if top == "upstreams" || reservedTopLevel[top] {
+		if top == "upstreams" {
 			if d.IsDir() && rel == top {
 				return filepath.SkipDir
 			}
@@ -798,9 +895,10 @@ func (m *Manager) dockerValidate(ctx context.Context, dir string) error {
 	args := []string{"run", "--rm",
 		"--entrypoint", "nginx",
 		"-v", dir + ":/etc/nginx:ro",
-		"-v", m.secretsDir + ":/etc/nginx-secrets:ro",
 		m.image, "-t"}
-	out, err := exec.CommandContext(cctx, "docker", args...).CombinedOutput()
+	cmd := exec.CommandContext(cctx, "docker", args...)
+	cmd.Env = docker.EnvWithHost(m.dockerHost)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("nginx -t: %v: %s", err, truncate(strings.TrimSpace(string(out)), 800))
 	}
@@ -814,82 +912,6 @@ func truncate(s string, n int) string {
 	return s[:n] + "..."
 }
 
-func (m *Manager) runCheckWithRetry(ctx context.Context, url string) error {
-	deadline := time.Now().Add(m.checkRetry)
-	var last error
-	for {
-		last = m.runCheck(ctx, url)
-		if last == nil {
-			return nil
-		}
-		if !time.Now().Before(deadline) || ctx.Err() != nil {
-			return last
-		}
-		select {
-		case <-ctx.Done():
-			return last
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
-}
-
-func (m *Manager) runCheck(ctx context.Context, url string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := m.checkClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return nil
-}
-
-// PutSecret writes a secret file (certificate key, htpasswd, ...) under the
-// secrets directory with mode 0600. Content is never logged or stored in SQLite.
-func (m *Manager) PutSecret(name string, r io.Reader) (int64, error) {
-	name = strings.TrimSpace(name)
-	if name == "" || strings.HasPrefix(name, "/") || strings.HasPrefix(name, "\\") {
-		return 0, fmt.Errorf("invalid secret name %q", name)
-	}
-	segs := strings.Split(name, "/")
-	segRe := regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	for _, seg := range segs {
-		if seg == "" || seg == "." || seg == ".." || !segRe.MatchString(seg) {
-			return 0, fmt.Errorf("invalid secret name %q (segments must match [A-Za-z0-9][A-Za-z0-9._-]*)", name)
-		}
-	}
-	dest := filepath.Join(append([]string{m.secretsDir}, segs...)...)
-	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-		return 0, err
-	}
-	tmp := dest + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return 0, err
-	}
-	n, copyErr := io.Copy(f, io.LimitReader(r, 64<<20))
-	closeErr := f.Close()
-	if err := errors.Join(copyErr, closeErr); err != nil {
-		_ = os.Remove(tmp)
-		return 0, err
-	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		_ = os.Remove(tmp)
-		return 0, err
-	}
-	if err := os.Rename(tmp, dest); err != nil {
-		_ = os.Remove(tmp)
-		return 0, err
-	}
-	return n, nil
-}
-
 // ForgetUpload removes the upload metadata of a finished deploy bundle while
 // keeping its content directory, which stays the service's project directory.
 func (m *Manager) ForgetUpload(id string) {
@@ -898,6 +920,7 @@ func (m *Manager) ForgetUpload(id string) {
 	}
 	_ = os.Remove(m.MetaPath(id))
 	_ = os.Remove(m.verifiedPath(id))
+	_ = os.Remove(m.queuedPath(id))
 }
 
 // DiscardUpload removes a bundle's upload content and metadata, used when an
@@ -909,6 +932,57 @@ func (m *Manager) DiscardUpload(id string) {
 	_ = os.RemoveAll(m.UploadDir(id))
 	_ = os.Remove(m.MetaPath(id))
 	_ = os.Remove(m.verifiedPath(id))
+	_ = os.Remove(m.queuedPath(id))
+}
+
+// ClaimVerifiedUploads claims verified nginx uploads that have not been
+// enqueued yet and returns their metadata. Claiming writes a .queued marker
+// so concurrent scans never enqueue the same bundle twice. Deploy bundles are
+// skipped: their task is created by the upload handler.
+func (m *Manager) ClaimVerifiedUploads() []bundle.Meta {
+	entries, err := os.ReadDir(m.metaDir())
+	if err != nil {
+		return nil
+	}
+	var out []bundle.Meta
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".verified") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".verified")
+		if !bundle.ValidID(id) {
+			continue
+		}
+		if _, err := os.Stat(m.queuedPath(id)); err == nil {
+			continue
+		}
+		meta, err := m.loadUploadMeta(id)
+		if err != nil || meta.Kind != "nginx" {
+			continue
+		}
+		if err := meta.Validate(); err != nil {
+			continue
+		}
+		if err := m.validateMetaRules(meta); err != nil {
+			continue
+		}
+		f, err := os.OpenFile(m.queuedPath(id), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			continue
+		}
+		_ = f.Close()
+		out = append(out, meta)
+	}
+	return out
+}
+
+// UnclaimUpload removes the queued marker after enqueueing failed so the next
+// scan can retry.
+func (m *Manager) UnclaimUpload(id string) {
+	if bundle.ValidID(id) {
+		_ = os.Remove(m.queuedPath(id))
+	}
 }
 
 // PruneUploads deletes uploaded content directories that are no longer
@@ -921,10 +995,14 @@ func (m *Manager) PruneUploads(keepDirs map[string]bool) {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if !e.IsDir() || name == ".meta" || !bundle.ValidID(name) {
+		if !e.IsDir() || name == ".meta" {
 			continue
 		}
-		if _, merr := os.Stat(m.MetaPath(name)); merr == nil {
+		id, ok := idFromDir(name)
+		if !ok {
+			continue
+		}
+		if _, merr := os.Stat(m.MetaPath(id)); merr == nil {
 			continue // upload not applied/queued yet
 		}
 		dir := filepath.Join(m.uploadsDir, name)
@@ -945,14 +1023,16 @@ func (m *Manager) ReconcileUploads(pending, keepDirs map[string]bool) {
 		for _, e := range entries {
 			name := e.Name()
 			base := strings.TrimSuffix(name, ".verified")
+			base = strings.TrimSuffix(base, ".queued")
 			base = strings.TrimSuffix(base, ".json")
-			if !bundle.ValidID(base) || pending[base] {
+			id, ok := idFromDir(base)
+			if !ok || pending[id] {
 				continue
 			}
-			if keepDirs[m.UploadDir(base)] {
-				m.ForgetUpload(base)
+			if keepDirs[m.UploadDir(id)] {
+				m.ForgetUpload(id)
 			} else {
-				m.DiscardUpload(base)
+				m.DiscardUpload(id)
 			}
 		}
 	}

@@ -1,6 +1,6 @@
 // Package cli implements the dockroll management subcommands. They talk to the
-// local daemon over the control socket (or over SSH with --host); an explicit
-// TCP --url is loopback-only.
+// local daemon over the control socket, or to a remote daemon over SSH with
+// --host.
 package cli
 
 import (
@@ -27,40 +27,33 @@ import (
 	"github.com/cuipeiyu/dockroll/internal/upgrader"
 )
 
-// pollInterval is the job polling interval for `deploy --wait`.
-var pollInterval = time.Second
-
 const usageText = `dockroll - zero-downtime deployment daemon for single-host Docker
 
 Usage:
   dockroll deploy add <path>...        stage compose + extra files into the local upload bundle
-  dockroll deploy push <name> [flags]  upload the bundle and queue a deployment (pull, health check, canary, cutover)
+  dockroll deploy push [flags]         upload the bundle and verify it (deployment runs asynchronously)
   dockroll services [flags]           list services
   dockroll status <name> [flags]      show one service
   dockroll job <job-id> [flags]       show deployment progress
   dockroll logs <name> [flags]        show logs of the current slot
   dockroll nginx add <path>...        stage files (by basename) into the local upload bundle
-  dockroll nginx push [flags]         upload the bundle, verify, queue async apply (validate, switch, check)
+  dockroll nginx push [flags]         upload the bundle and verify integrity (apply runs asynchronously)
   dockroll nginx reload [flags]       validate and reload nginx (shared lock with deploys)
   dockroll nginx status               show active config id and recent tasks
-  dockroll nginx secret put <name>    store a secret read from stdin (0600, never logged)
   dockroll upgrade [flags]            replace the binaries with the latest release, then offer to restart
   dockroll serve [flags]              start the daemon (dispatches to dockroll-agent serve)
   dockroll agent [args]               run dockroll-agent directly (plugin dispatch)
   dockroll version                    print the version
   dockroll help                       show this help
 
-Common flags (deploy push / services / status / job / logs):
-  --config <path>   config file (default /etc/dockroll/config.yaml); resolves the socket or URL
-  --url <url>       TCP daemon base URL (loopback only; overrides the default control-socket connection)
+Common flags (deploy push / nginx push|status|reload / services / status / job / logs):
+  --config <path>   config file (default /etc/dockroll/config.yaml); resolves the control socket
   --host <target>   remote daemon over SSH (user@host); the remote dockroll-agent relay
-                    pipes HTTP to the control socket
-  --json            print raw JSON instead of a table (deploy/services/status/job/nginx push|status)
+                    pipes HTTP to the control socket (default: $DOCKROLL_SSH_HOST)
+  --json            print raw JSON instead of a table (deploy push / nginx push / services / status / job)
 
 Deploy push flags:
-  --image <ref>      image for the primary service (required unless the compose sets one)
-  --wait             follow the deployment until it finishes; exits 1 on failure
-  --wait-timeout <d> maximum time to wait with --wait (default 15m)
+  (the image comes from the primary service's image: in the compose file; there is no image flag)
 
 Logs flags:
   --full             show the full operation log (dockroll.log) instead of deploy.log
@@ -69,7 +62,6 @@ Logs flags:
 
 Upgrade flags:
   --config <path>    config file used to locate the daemon for the post-restart health check
-  --url <url>        daemon base URL override for the health check
 `
 
 // Run executes a management subcommand and returns the process exit code.
@@ -122,37 +114,33 @@ type apiClient struct {
 	hc   *http.Client
 }
 
-func newAPIClient(cfgPath, rawURL, host string) (*apiClient, error) {
+// apiClientFactory is overridable in tests so they can point the CLI at a
+// local test server.
+var apiClientFactory = newAPIClient
+
+func newAPIClient(cfgPath, host string) (*apiClient, error) {
 	cfg, err := config.Load(cfgPath, config.Overrides{})
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
+	}
+	if strings.TrimSpace(host) == "" {
+		host = strings.TrimSpace(os.Getenv("DOCKROLL_SSH_HOST"))
 	}
 	if h := strings.TrimSpace(host); h != "" {
 		// SSH is the transport and the authentication; the dummy base is only
 		// used to build request URLs, the dialer ignores it.
 		return &apiClient{base: "http://dockroll.internal", hc: newSSHHTTPClient(h, os.Stderr)}, nil
 	}
-	// Local default: use the control socket when no TCP endpoint was requested.
-	// The socket is gated by its file permissions (0660 root:dockroll).
-	if strings.TrimSpace(rawURL) == "" {
-		if sp := strings.TrimSpace(cfg.ControlSocket); sp != "" &&
-			!strings.EqualFold(sp, "off") && !strings.EqualFold(sp, "none") {
-			if fi, serr := os.Stat(sp); serr == nil && fi.Mode()&os.ModeSocket != 0 {
-				return &apiClient{base: "http://dockroll.internal", hc: newUnixHTTPClient(sp)}, nil
-			}
+	// Local: the CLI talks to the daemon over the control socket. The socket is
+	// gated by its file permissions (0660 root:dockroll).
+	if sp := strings.TrimSpace(cfg.ControlSocket); sp != "" &&
+		!strings.EqualFold(sp, "off") && !strings.EqualFold(sp, "none") {
+		if fi, serr := os.Stat(sp); serr == nil && fi.Mode()&os.ModeSocket != 0 {
+			return &apiClient{base: "http://dockroll.internal", hc: newUnixHTTPClient(sp)}, nil
 		}
 	}
-	base := strings.TrimSpace(rawURL)
-	if base == "" {
-		base = "http://" + config.LoopbackAddr(cfg.Listen)
-	} else if !strings.Contains(base, "://") {
-		base = "http://" + base
-	}
-	base = strings.TrimRight(base, "/")
-	if err := config.ValidateURL(base); err != nil {
-		return nil, err
-	}
-	return &apiClient{base: base, hc: &http.Client{Timeout: 30 * time.Second}}, nil
+	return nil, fmt.Errorf("control socket %s not found; start dockroll on this host or set --host user@host / DOCKROLL_SSH_HOST to reach a remote daemon",
+		strings.TrimSpace(cfg.ControlSocket))
 }
 
 // newUnixHTTPClient returns an HTTP client that dials the daemon control
@@ -289,11 +277,10 @@ func parseFlags(fs *flag.FlagSet, args []string) (positional []string, errHelp b
 	return pos, false, nil
 }
 
-func addCommonFlags(fs *flag.FlagSet) (cfgPath, rawURL, host *string) {
+func addCommonFlags(fs *flag.FlagSet) (cfgPath, host *string) {
 	cfgPath = fs.String("config", config.DefaultConfigPath, "config file path")
-	rawURL = fs.String("url", "", "TCP daemon base URL (loopback only; overrides the control socket)")
-	host = fs.String("host", "", "remote daemon over SSH (user@host)")
-	return cfgPath, rawURL, host
+	host = fs.String("host", "", "remote daemon over SSH (user@host; default $DOCKROLL_SSH_HOST)")
+	return cfgPath, host
 }
 
 func fail(w io.Writer, format string, args ...any) int {
@@ -409,7 +396,7 @@ func (c *apiClient) job(id string) (*jobInfo, []byte, error) {
 
 func cmdDeploy(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return fail(stderr, "usage: dockroll deploy <add <file-or-dir>... | push <service> [flags]>")
+		return fail(stderr, "usage: dockroll deploy <add <file-or-dir>... | push [flags]>")
 	}
 	switch args[0] {
 	case "add":
@@ -417,58 +404,17 @@ func cmdDeploy(args []string, stdout, stderr io.Writer) int {
 	case "push":
 		return cmdDeployPush(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
-		fmt.Fprintln(stdout, "usage: dockroll deploy add <file-or-dir>... | deploy push <service> --image <ref> [--wait]")
+		fmt.Fprintln(stdout, "usage: dockroll deploy add <file-or-dir>... | deploy push [flags]")
 		return 0
 	default:
 		return fail(stderr, "unknown deploy subcommand %q (use deploy add / deploy push)", args[0])
 	}
 }
 
-// waitJob follows a deployment job until it succeeds or fails.
-func waitJob(client *apiClient, jobID string, timeout time.Duration, stdout, stderr io.Writer, asJSON bool) int {
-	deadline := time.Now().Add(timeout)
-	lastStep := ""
-	if !asJSON {
-		fmt.Fprintf(stdout, "job %s started\n", jobID)
-	}
-	for {
-		j, raw, err := client.job(jobID)
-		if err != nil {
-			return fail(stderr, "poll job: %v", err)
-		}
-		if !asJSON && j.Step != lastStep {
-			fmt.Fprintf(stdout, "  step: %s\n", j.Step)
-			lastStep = j.Step
-		}
-		switch j.Status {
-		case "succeeded":
-			if asJSON {
-				if err := printJSON(stdout, raw); err != nil {
-					return fail(stderr, "write output: %v", err)
-				}
-			} else {
-				fmt.Fprintf(stdout, "succeeded (%s)\n", j.Step)
-			}
-			return 0
-		case "failed":
-			if asJSON {
-				_ = printJSON(stdout, raw)
-			}
-			return fail(stderr, "deployment failed at step %s: %s", j.Step, j.Error)
-		}
-		if time.Now().After(deadline) {
-			return fail(stderr, "timed out after %s waiting for job %s (status %s at step %s)", timeout, j.ID, j.Status, j.Step)
-		}
-		time.Sleep(pollInterval)
-	}
-}
-
-// --- services ----------------------------------------------------------------
-
 func cmdServices(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll services", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath, rawURL, host := addCommonFlags(fs)
+	cfgPath, host := addCommonFlags(fs)
 	asJSON := fs.Bool("json", false, "print raw JSON")
 
 	pos, help, err := parseFlags(fs, args)
@@ -481,7 +427,7 @@ func cmdServices(args []string, stdout, stderr io.Writer) int {
 	if len(pos) != 0 {
 		return fail(stderr, "usage: dockroll services [--json]")
 	}
-	client, err := newAPIClient(*cfgPath, *rawURL, *host)
+	client, err := apiClientFactory(*cfgPath, *host)
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
@@ -568,7 +514,7 @@ func canaryText(strategy string, seconds int) string {
 func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath, rawURL, host := addCommonFlags(fs)
+	cfgPath, host := addCommonFlags(fs)
 	asJSON := fs.Bool("json", false, "print raw JSON")
 
 	pos, help, err := parseFlags(fs, args)
@@ -581,7 +527,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	if len(pos) != 1 {
 		return fail(stderr, "usage: dockroll status <name> [--json]")
 	}
-	client, err := newAPIClient(*cfgPath, *rawURL, *host)
+	client, err := apiClientFactory(*cfgPath, *host)
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
@@ -643,7 +589,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 func cmdJob(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll job", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath, rawURL, host := addCommonFlags(fs)
+	cfgPath, host := addCommonFlags(fs)
 	asJSON := fs.Bool("json", false, "print raw JSON")
 
 	pos, help, err := parseFlags(fs, args)
@@ -656,7 +602,7 @@ func cmdJob(args []string, stdout, stderr io.Writer) int {
 	if len(pos) != 1 {
 		return fail(stderr, "usage: dockroll job <job-id> [--json]")
 	}
-	client, err := newAPIClient(*cfgPath, *rawURL, *host)
+	client, err := apiClientFactory(*cfgPath, *host)
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
@@ -694,7 +640,7 @@ func cmdJob(args []string, stdout, stderr io.Writer) int {
 func cmdLogs(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll logs", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath, rawURL, host := addCommonFlags(fs)
+	cfgPath, host := addCommonFlags(fs)
 	full := fs.Bool("full", false, "show dockroll.log (full operation log)")
 	lines := fs.Int("n", 50, "number of lines from the end (0 for all)")
 	follow := fs.Bool("f", false, "follow the log")
@@ -709,10 +655,10 @@ func cmdLogs(args []string, stdout, stderr io.Writer) int {
 	if len(pos) != 1 {
 		return fail(stderr, "usage: dockroll logs <name> [--full] [-n lines] [-f]")
 	}
-	if strings.TrimSpace(*host) != "" {
-		return fail(stderr, "logs reads slot files on the daemon host; run it there without --host")
+	if strings.TrimSpace(*host) != "" || strings.TrimSpace(os.Getenv("DOCKROLL_SSH_HOST")) != "" {
+		return fail(stderr, "logs reads slot files on the daemon host; run it there without --host/DOCKROLL_SSH_HOST")
 	}
-	client, err := newAPIClient(*cfgPath, *rawURL, *host)
+	client, err := apiClientFactory(*cfgPath, *host)
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
@@ -825,7 +771,6 @@ func cmdUpgrade(args []string, version string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll upgrade", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", config.DefaultConfigPath, "config file path")
-	rawURL := fs.String("url", "", "daemon base URL for the health check")
 	target := fs.String("version", "", "release tag to install (default latest)")
 
 	pos, help, err := parseFlags(fs, args)
@@ -844,7 +789,7 @@ func cmdUpgrade(args []string, version string, stdout, stderr io.Writer) int {
 	if err := probeWritableDir(dir); err != nil {
 		return fail(stderr, "cannot write %s: %v (run with sudo: sudo dockroll upgrade)", dir, err)
 	}
-	client, err := newAPIClient(*cfgPath, *rawURL, "")
+	client, err := apiClientFactory(*cfgPath, "")
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
@@ -1018,12 +963,13 @@ type taskAccept struct {
 }
 
 type taskInfo struct {
-	ID     string `json:"task_id"`
-	Kind   string `json:"kind"`
-	Status string `json:"status"`
-	Step   string `json:"step"`
-	Error  string `json:"error"`
-	Result string `json:"result"`
+	ID      string `json:"task_id"`
+	Kind    string `json:"kind"`
+	Status  string `json:"status"`
+	Step    string `json:"step"`
+	Error   string `json:"error"`
+	Payload string `json:"payload"`
+	Result  string `json:"result"`
 }
 
 func postMeta(client *apiClient, meta bundle.Meta) (int, []byte, error) {
@@ -1047,137 +993,155 @@ func postMeta(client *apiClient, meta bundle.Meta) (int, []byte, error) {
 	return status, body, lerr
 }
 
-func uploadArchive(client *apiClient, meta bundle.Meta, dir string, checks []string) (taskAccept, []byte, error) {
-	var acc taskAccept
-	q := url.Values{}
-	for _, c := range checks {
-		q.Add("check", c)
-	}
+// uploadStagedArchive streams the archive staged by `add` unchanged (it is
+// deterministic, so its bytes match the content id computed at add time).
+func uploadStagedArchive(client *apiClient, meta bundle.Meta) ([]byte, error) {
+	archive := bundle.ArchivePath(bundle.Dir())
 	path := "/internal/uploads/" + url.PathEscape(meta.ID)
-	if len(q) > 0 {
-		path += "?" + q.Encode()
-	}
 	var status int
 	var body []byte
 	var lerr error
 	for attempt := 0; attempt < 3; attempt++ {
-		// Stream a freshly built archive on every attempt so large bundles
-		// never sit in memory and retries send the complete file set.
-		pr, pw := io.Pipe()
-		go func() {
-			if werr := bundle.WriteArchive(dir, meta, pw); werr != nil {
-				_ = pw.CloseWithError(werr)
-				return
-			}
-			_ = pw.Close()
-		}()
-		status, body, lerr = client.doStream(http.MethodPut, path, "application/gzip", pr)
-		_ = pr.Close()
+		f, oerr := os.Open(archive)
+		if oerr != nil {
+			return nil, fmt.Errorf("open staged archive: %w", oerr)
+		}
+		status, body, lerr = client.doStream(http.MethodPut, path, "application/gzip", f)
+		_ = f.Close()
 		if lerr == nil && status < 500 {
 			break
 		}
 		time.Sleep(time.Duration(attempt+1) * 300 * time.Millisecond)
 	}
 	if lerr != nil {
-		return acc, nil, lerr
+		return nil, lerr
 	}
-	if status != http.StatusAccepted {
-		return acc, body, apiError(status, body)
+	if status != http.StatusAccepted && status != http.StatusOK {
+		return nil, apiError(status, body)
 	}
-	if err := json.Unmarshal(body, &acc); err != nil || acc.TaskID == "" {
-		return acc, body, fmt.Errorf("unexpected response from daemon: %s", strings.TrimSpace(string(body)))
-	}
-	return acc, body, nil
+	return body, nil
 }
 
-func (c *apiClient) task(id string) (*taskInfo, []byte, error) {
-	status, body, err := c.do(http.MethodGet, "/internal/tasks/"+url.PathEscape(id), nil, "")
-	if err != nil {
-		return nil, nil, err
-	}
-	if status != http.StatusOK {
-		return nil, nil, apiError(status, body)
-	}
-	var t taskInfo
-	if err := json.Unmarshal(body, &t); err != nil {
-		return nil, nil, fmt.Errorf("decode task: %w", err)
-	}
-	return &t, body, nil
-}
-
-func waitTask(client *apiClient, taskID string, timeout time.Duration, stdout, stderr io.Writer, asJSON bool) int {
-	deadline := time.Now().Add(timeout)
-	lastStep := ""
-	if !asJSON {
-		fmt.Fprintf(stdout, "task %s queued\n", taskID)
-	}
-	for {
-		t, raw, err := client.task(taskID)
-		if err != nil {
-			return fail(stderr, "poll task: %v", err)
-		}
-		if !asJSON && t.Step != "" && t.Step != lastStep {
-			fmt.Fprintf(stdout, "  step: %s\n", t.Step)
-			lastStep = t.Step
-		}
-		switch t.Status {
-		case "succeeded":
-			if t.Kind == "deploy" && t.Result != "" {
-				// Bluegreen canary windows run in the background; follow the
-				// deployment job to its final outcome.
-				return waitJob(client, t.Result, time.Until(deadline), stdout, stderr, asJSON)
-			}
-			if asJSON {
-				if err := printJSON(stdout, raw); err != nil {
-					return fail(stderr, "write output: %v", err)
-				}
-			} else {
-				fmt.Fprintf(stdout, "succeeded (%s)\n", t.Step)
-			}
-			return 0
-		case "failed":
-			if asJSON {
-				_ = printJSON(stdout, raw)
-			}
-			return fail(stderr, "task failed at step %s: %s", t.Step, t.Error)
-		}
-		if time.Now().After(deadline) {
-			return fail(stderr, "timed out after %s waiting for task %s (status %s at step %s)", timeout, t.ID, t.Status, t.Step)
-		}
-		time.Sleep(pollInterval)
-	}
-}
-
-func pushBundle(client *apiClient, meta bundle.Meta, checks []string, wait bool, waitTimeout time.Duration, stdout, stderr io.Writer, asJSON bool) int {
+// pushDeployBundle uploads a deploy bundle and verifies it. The image comes
+// from the compose file; the push ends once the daemon accepts the upload and
+// queues the deployment task (deployment itself is asynchronous, observe it
+// with `dockroll job`).
+func pushDeployBundle(client *apiClient, meta bundle.Meta, stdout, stderr io.Writer, asJSON bool) int {
 	dir := bundle.Dir()
-	for _, f := range meta.Files {
-		if _, serr := os.Stat(filepath.Join(dir, filepath.FromSlash(f.Path))); serr != nil {
-			return fail(stderr, "bundle %s is missing staged file %s: %v (run add again)", meta.ID, f.Path, serr)
-		}
+	if _, serr := os.Stat(filepath.Join(dir, filepath.FromSlash(meta.Files[0].Path))); serr != nil {
+		return fail(stderr, "bundle %s is missing staged files: %v (run add again)", meta.ID, serr)
 	}
 	status, body, err := postMeta(client, meta)
 	if err != nil {
 		return fail(stderr, "send bundle-meta: %v", err)
 	}
-	if status != http.StatusCreated {
+	if status != http.StatusCreated && status != http.StatusAccepted && status != http.StatusOK {
 		return fail(stderr, "%v", apiError(status, body))
 	}
-	acc, raw, err := uploadArchive(client, meta, dir, checks)
-	if err != nil {
-		return fail(stderr, "upload bundle: %v", err)
+	var init struct {
+		Status string `json:"status"`
 	}
-	_ = bundle.Clear(bundle.Dir(), bundle.MetaFile())
-	if !wait {
+	_ = json.Unmarshal(body, &init)
+	if init.Status == "already-present" {
+		// The daemon already holds this content id: upload is skipped, the
+		// bundle state was reset for re-processing (nginx re-apply / deploy).
+		var acc taskAccept
+		_ = json.Unmarshal(body, &acc)
+		_ = bundle.Clear(bundle.Dir(), bundle.MetaFile())
 		if asJSON {
-			if err := printJSON(stdout, raw); err != nil {
+			if err := printJSON(stdout, body); err != nil {
 				return fail(stderr, "write output: %v", err)
 			}
 			return 0
 		}
-		fmt.Fprintf(stdout, "bundle %s verified; task %s queued (%s)\n", acc.ID, acc.TaskID, acc.Kind)
+		fmt.Fprintf(stdout, "%s\n", acc.ID)
 		return 0
 	}
-	return waitTask(client, acc.TaskID, waitTimeout, stdout, stderr, asJSON)
+	raw, err := uploadStagedArchive(client, meta)
+	if err != nil {
+		return fail(stderr, "upload bundle: %v", err)
+	}
+	var acc taskAccept
+	if err := json.Unmarshal(raw, &acc); err != nil || acc.TaskID == "" {
+		return fail(stderr, "unexpected response from daemon: %s", strings.TrimSpace(string(raw)))
+	}
+	_ = bundle.Clear(bundle.Dir(), bundle.MetaFile())
+	if asJSON {
+		if err := printJSON(stdout, raw); err != nil {
+			return fail(stderr, "write output: %v", err)
+		}
+		return 0
+	}
+	fmt.Fprintf(stdout, "%s\n", acc.ID)
+	return 0
+}
+
+// pushNginxBundle uploads the staged nginx bundle. The push flow ends once the
+// daemon confirms integrity of the uploaded files; applying the config is an
+// independent asynchronous task (observed via `nginx status`).
+func pushNginxBundle(client *apiClient, meta bundle.Meta, stdout, stderr io.Writer, asJSON bool) int {
+	dir := bundle.Dir()
+	if _, serr := os.Stat(filepath.Join(dir, filepath.FromSlash(meta.Files[0].Path))); serr != nil {
+		return fail(stderr, "bundle %s is missing staged files: %v (run add again)", meta.ID, serr)
+	}
+	status, body, err := postMeta(client, meta)
+	if err != nil {
+		return fail(stderr, "send bundle-meta: %v", err)
+	}
+	if status != http.StatusCreated && status != http.StatusAccepted && status != http.StatusOK {
+		return fail(stderr, "%v", apiError(status, body))
+	}
+	var init struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	_ = json.Unmarshal(body, &init)
+	if init.Status == "already-present" {
+		_ = bundle.Clear(bundle.Dir(), bundle.MetaFile())
+		if asJSON {
+			if err := printJSON(stdout, body); err != nil {
+				return fail(stderr, "write output: %v", err)
+			}
+			return 0
+		}
+		fmt.Fprintf(stdout, "%s\n", init.ID)
+		return 0
+	}
+	raw, err := uploadStagedArchive(client, meta)
+	if err != nil {
+		return fail(stderr, "upload bundle: %v", err)
+	}
+	var res struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil || res.ID == "" || res.Status != "verified" {
+		return fail(stderr, "unexpected response from daemon: %s", strings.TrimSpace(string(raw)))
+	}
+	_ = bundle.Clear(bundle.Dir(), bundle.MetaFile())
+	if asJSON {
+		if err := printJSON(stdout, raw); err != nil {
+			return fail(stderr, "write output: %v", err)
+		}
+		return 0
+	}
+	fmt.Fprintf(stdout, "%s\n", res.ID)
+	return 0
+}
+
+// finalizeBundle stages the deterministic archive for a freshly added bundle,
+// derives its content id (sha1:<hex of the archive>) and persists the meta.
+func finalizeBundle(meta bundle.Meta) (bundle.Meta, error) {
+	dir := bundle.Dir()
+	_, id, err := bundle.WriteArchiveToFile(dir, meta, bundle.ArchivePath(dir))
+	if err != nil {
+		return meta, err
+	}
+	meta.ID = id
+	if err := bundle.SaveMeta(bundle.MetaFile(), meta); err != nil {
+		return meta, err
+	}
+	return meta, nil
 }
 
 // --- deploy add / push -------------------------------------------------------
@@ -1185,7 +1149,7 @@ func pushBundle(client *apiClient, meta bundle.Meta, checks []string, wait bool,
 func cmdDeployAdd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll deploy add", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	_, _, _ = addCommonFlags(fs)
+	_, _ = addCommonFlags(fs)
 	pos, help, err := parseFlags(fs, args)
 	if help {
 		return 0
@@ -1200,20 +1164,30 @@ func cmdDeployAdd(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
-	if err := bundle.SaveMeta(bundle.MetaFile(), meta); err != nil {
+	meta, err = finalizeBundle(meta)
+	if err != nil {
 		return fail(stderr, "%v", err)
 	}
-	fmt.Fprintf(stdout, "bundle %s staged (%d files); run `dockroll deploy push <service> --image <ref>`\n", meta.ID, len(meta.Files))
+	fmt.Fprintf(stdout, "bundle %s staged (%d files); run `dockroll deploy push`\n", meta.ID, len(meta.Files))
 	return 0
+}
+
+// validateDeployBundle is the basic client-side check before a deploy push:
+// the bundle has to carry docker-compose.yml (or compose.yml). Mirrors the
+// server-side rule so a bad bundle fails locally instead of after upload.
+func validateDeployBundle(meta bundle.Meta) error {
+	for _, f := range meta.Files {
+		if f.Path == "docker-compose.yml" || f.Path == "compose.yml" {
+			return nil
+		}
+	}
+	return fmt.Errorf("deploy bundle must contain docker-compose.yml: run `dockroll deploy add ./docker-compose.yml` first")
 }
 
 func cmdDeployPush(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll deploy push", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath, rawURL, host := addCommonFlags(fs)
-	image := fs.String("image", "", "image for the primary service")
-	wait := fs.Bool("wait", false, "wait for the task to finish")
-	waitTimeout := fs.Duration("wait-timeout", 15*time.Minute, "maximum time to wait with --wait")
+	cfgPath, host := addCommonFlags(fs)
 	asJSON := fs.Bool("json", false, "print raw JSON")
 	pos, help, err := parseFlags(fs, args)
 	if help {
@@ -1222,10 +1196,9 @@ func cmdDeployPush(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
-	if len(pos) != 1 {
-		return fail(stderr, "usage: dockroll deploy push <service> [--image <ref>] [--wait]")
+	if len(pos) != 0 {
+		return fail(stderr, "usage: dockroll deploy push [flags]")
 	}
-	name := pos[0]
 	meta, err := bundle.LoadMeta(bundle.MetaFile())
 	if err != nil {
 		return fail(stderr, "load bundle: %v (run `dockroll deploy add` first)", err)
@@ -1233,25 +1206,30 @@ func cmdDeployPush(args []string, stdout, stderr io.Writer) int {
 	if meta.Kind != "deploy" {
 		return fail(stderr, "bundle %s is for %s, not deploy", meta.ID, meta.Kind)
 	}
-	meta.Deploy = &bundle.DeployParams{Service: name, Image: strings.TrimSpace(*image)}
+	// The primary service name and image come from the compose file; the
+	// request carries no overrides.
 	if err := meta.Validate(); err != nil {
+		return fail(stderr, "%v", err)
+	}
+	// Basic pre-push check: a deploy bundle must contain a compose file.
+	if err := validateDeployBundle(meta); err != nil {
 		return fail(stderr, "%v", err)
 	}
 	if err := bundle.SaveMeta(bundle.MetaFile(), meta); err != nil {
 		return fail(stderr, "%v", err)
 	}
-	client, err := newAPIClient(*cfgPath, *rawURL, *host)
+	client, err := apiClientFactory(*cfgPath, *host)
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
-	return pushBundle(client, meta, nil, *wait, *waitTimeout, stdout, stderr, *asJSON)
+	return pushDeployBundle(client, meta, stdout, stderr, *asJSON)
 }
 
 // --- nginx -------------------------------------------------------------------
 
 func cmdNginx(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return fail(stderr, "usage: dockroll nginx <add|push|status|reload|secret> [flags]")
+		return fail(stderr, "usage: dockroll nginx <add|push|status|reload> [flags]")
 	}
 	switch args[0] {
 	case "add":
@@ -1262,10 +1240,8 @@ func cmdNginx(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdNginxReload(args[1:], stdout, stderr)
 	case "status":
 		return cmdNginxStatus(args[1:], stdout, stderr)
-	case "secret":
-		return cmdNginxSecret(args[1:], stdin, stdout, stderr)
 	case "help", "-h", "--help":
-		fmt.Fprintln(stdout, "usage: dockroll nginx <add <file-or-dir>...|push [--check <url>]...|reload|status|secret put <name>> [flags]")
+		fmt.Fprintln(stdout, "usage: dockroll nginx <add <file-or-dir>...|push|reload|status> [flags]")
 		return 0
 	default:
 		return fail(stderr, "unknown nginx subcommand %q", args[0])
@@ -1275,7 +1251,7 @@ func cmdNginx(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 func cmdNginxAdd(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll nginx add", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	_, _, _ = addCommonFlags(fs)
+	_, _ = addCommonFlags(fs)
 	pos, help, err := parseFlags(fs, args)
 	if help {
 		return 0
@@ -1290,7 +1266,8 @@ func cmdNginxAdd(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
-	if err := bundle.SaveMeta(bundle.MetaFile(), meta); err != nil {
+	meta, err = finalizeBundle(meta)
+	if err != nil {
 		return fail(stderr, "%v", err)
 	}
 	fmt.Fprintf(stdout, "bundle %s staged (%d files); run `dockroll nginx push`\n", meta.ID, len(meta.Files))
@@ -1300,14 +1277,7 @@ func cmdNginxAdd(args []string, stdout, stderr io.Writer) int {
 func cmdNginxPush(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll nginx push", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath, rawURL, host := addCommonFlags(fs)
-	var checks []string
-	fs.Func("check", "URL to GET after switching; expect 2xx (repeatable)", func(v string) error {
-		checks = append(checks, v)
-		return nil
-	})
-	wait := fs.Bool("wait", false, "wait for the task to finish")
-	waitTimeout := fs.Duration("wait-timeout", 15*time.Minute, "maximum time to wait with --wait")
+	cfgPath, host := addCommonFlags(fs)
 	asJSON := fs.Bool("json", false, "print raw JSON")
 	pos, help, err := parseFlags(fs, args)
 	if help {
@@ -1317,7 +1287,7 @@ func cmdNginxPush(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, "%v", err)
 	}
 	if len(pos) != 0 {
-		return fail(stderr, "usage: dockroll nginx push [--check <url>]... [--wait]")
+		return fail(stderr, "usage: dockroll nginx push")
 	}
 	meta, err := bundle.LoadMeta(bundle.MetaFile())
 	if err != nil {
@@ -1326,17 +1296,17 @@ func cmdNginxPush(args []string, stdout, stderr io.Writer) int {
 	if meta.Kind != "nginx" {
 		return fail(stderr, "bundle %s is for %s, not nginx", meta.ID, meta.Kind)
 	}
-	client, err := newAPIClient(*cfgPath, *rawURL, *host)
+	client, err := apiClientFactory(*cfgPath, *host)
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
-	return pushBundle(client, meta, checks, *wait, *waitTimeout, stdout, stderr, *asJSON)
+	return pushNginxBundle(client, meta, stdout, stderr, *asJSON)
 }
 
 func cmdNginxReload(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll nginx reload", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath, rawURL, host := addCommonFlags(fs)
+	cfgPath, host := addCommonFlags(fs)
 	pos, help, err := parseFlags(fs, args)
 	if help {
 		return 0
@@ -1347,7 +1317,7 @@ func cmdNginxReload(args []string, stdout, stderr io.Writer) int {
 	if len(pos) != 0 {
 		return fail(stderr, "usage: dockroll nginx reload")
 	}
-	client, err := newAPIClient(*cfgPath, *rawURL, *host)
+	client, err := apiClientFactory(*cfgPath, *host)
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
@@ -1365,7 +1335,7 @@ func cmdNginxReload(args []string, stdout, stderr io.Writer) int {
 func cmdNginxStatus(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dockroll nginx status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath, rawURL, host := addCommonFlags(fs)
+	cfgPath, host := addCommonFlags(fs)
 	asJSON := fs.Bool("json", false, "print raw JSON")
 	pos, help, err := parseFlags(fs, args)
 	if help {
@@ -1377,7 +1347,7 @@ func cmdNginxStatus(args []string, stdout, stderr io.Writer) int {
 	if len(pos) != 0 {
 		return fail(stderr, "usage: dockroll nginx status")
 	}
-	client, err := newAPIClient(*cfgPath, *rawURL, *host)
+	client, err := apiClientFactory(*cfgPath, *host)
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
@@ -1406,56 +1376,11 @@ func cmdNginxStatus(args []string, stdout, stderr io.Writer) int {
 	if len(st.Tasks) > 0 {
 		fmt.Fprintln(stdout, "recent tasks:")
 		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "TASK\tKIND\tSTATUS\tSTEP\tERROR")
+		fmt.Fprintln(tw, "TASK\tKIND\tSTATUS\tSTEP\tRESULT\tERROR")
 		for _, t := range st.Tasks {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", t.ID, t.Kind, t.Status, dash(t.Step), dash(t.Error))
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", t.ID, t.Kind, t.Status, dash(t.Step), dash(t.Result), dash(t.Error))
 		}
 		_ = tw.Flush()
 	}
-	return 0
-}
-
-func cmdNginxSecret(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] != "put" {
-		return fail(stderr, "usage: dockroll nginx secret put <name>   (content is read from stdin)")
-	}
-	fs := flag.NewFlagSet("dockroll nginx secret put", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	cfgPath, rawURL, host := addCommonFlags(fs)
-	pos, help, err := parseFlags(fs, args[1:])
-	if help {
-		return 0
-	}
-	if err != nil {
-		return fail(stderr, "%v", err)
-	}
-	if len(pos) != 1 {
-		return fail(stderr, "usage: dockroll nginx secret put <name>   (content is read from stdin)")
-	}
-	name := pos[0]
-	segs := strings.Split(name, "/")
-	escaped := make([]string, len(segs))
-	for i, seg := range segs {
-		escaped[i] = url.PathEscape(seg)
-	}
-	client, err := newAPIClient(*cfgPath, *rawURL, *host)
-	if err != nil {
-		return fail(stderr, "%v", err)
-	}
-	status, raw, err := client.doStream(http.MethodPut, "/internal/secrets/"+strings.Join(escaped, "/"), "application/octet-stream", stdin)
-	if err != nil {
-		return fail(stderr, "request failed: %v", err)
-	}
-	if status != http.StatusOK {
-		return fail(stderr, "%v", apiError(status, raw))
-	}
-	var res struct {
-		Name  string `json:"name"`
-		Bytes int64  `json:"bytes"`
-	}
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return fail(stderr, "unexpected response: %s", strings.TrimSpace(string(raw)))
-	}
-	fmt.Fprintf(stdout, "secret %s stored (%d bytes); run `dockroll nginx reload` to apply\n", res.Name, res.Bytes)
 	return 0
 }

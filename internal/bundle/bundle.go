@@ -1,9 +1,3 @@
-// Package bundle implements the client-side upload bundle used by
-// `dockroll nginx add` and `dockroll deploy add`: original files are staged in
-// a local temp directory while a separate bundle-meta file records the id,
-// file list, sizes and hashes. Push sends bundle-meta as a pre-request and
-// then uploads the bundle archive; the daemon verifies every file against the
-// meta before accepting it.
 package bundle
 
 import (
@@ -11,6 +5,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -44,8 +39,14 @@ func defaultMetaPath() string {
 }
 
 var (
-	idRe       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	// Content ids are the sha1 digest of the deterministic gzip tar archive,
+	// written as sha1:<40 hex>. The algorithm name is the prefix so a receiver
+	// can pick the matching digest to verify the archive. Legacy random ids
+	// (timestamp + random suffix) stay valid so existing metadata and
+	// directories keep working, as do other supported algorithm prefixes.
+	idRe       = regexp.MustCompile(`^(sha1:[0-9a-f]{40}|sha256:[0-9a-f]{64}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$`)
 	shaRe      = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	hexRe      = regexp.MustCompile(`^[0-9a-f]+$`)
 	validKinds = map[string]bool{"nginx": true, "deploy": true}
 )
 
@@ -55,25 +56,115 @@ type File struct {
 	SHA256 string `json:"sha256"`
 }
 
-type DeployParams struct {
-	Service string `json:"service"`
-	Image   string `json:"image"`
-	Workdir string `json:"workdir,omitempty"`
-}
-
 type Meta struct {
-	ID        string        `json:"id"`
-	Kind      string        `json:"kind"`
-	CreatedAt string        `json:"created_at"`
-	Files     []File        `json:"files"`
-	Deploy    *DeployParams `json:"deploy,omitempty"`
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	CreatedAt string `json:"created_at"`
+	Files     []File `json:"files"`
 }
 
-// NewID returns a unique-enough bundle id: timestamp + random suffix.
+// ArchivePath returns the path of the staged archive for a bundle dir.
+func ArchivePath(dir string) string { return filepath.Join(dir, ".archive.tgz") }
+
+// WriteArchiveToFile writes the deterministic archive to a file and returns
+// its size and content id. The CLI stages the archive once during `add` and
+// uploads/skips it during `push`.
+func WriteArchiveToFile(dir string, meta Meta, archivePath string) (int64, string, error) {
+	if err := meta.Validate(); err != nil {
+		return 0, "", err
+	}
+	tmp := archivePath + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return 0, "", err
+	}
+	h := sha1.New()
+	werr := WriteArchive(dir, meta, io.MultiWriter(f, h))
+	closeErr := f.Close()
+	if werr != nil || closeErr != nil {
+		_ = os.Remove(tmp)
+		return 0, "", errors.Join(werr, closeErr)
+	}
+	if err := os.Rename(tmp, archivePath); err != nil {
+		_ = os.Remove(tmp)
+		return 0, "", err
+	}
+	fi, err := os.Stat(archivePath)
+	if err != nil {
+		return 0, "", err
+	}
+	return fi.Size(), "sha1:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// NewID is only used for task ids (deploy / nginx-apply tasks). Bundle ids
+// are content hashes computed by the CLI at push time.
 func NewID() string {
 	var b [4]byte
 	_, _ = rand.Read(b[:])
 	return time.Now().UTC().Format("20060102-150405") + "-" + hex.EncodeToString(b[:])
+}
+
+// ContentID derives the bundle id from the deterministic gzip tar archive of
+// the bundle: the sha1 digest prefixed with its algorithm name (sha1:<hex>).
+// File order in the archive follows meta.Files (sorted by path), tar headers
+// carry no timestamps, and gzip writes no header timestamp, so the same file
+// set always yields the same bytes and therefore the same id.
+func ContentID(archive []byte) string {
+	sum := sha1.Sum(archive)
+	return "sha1:" + hex.EncodeToString(sum[:])
+}
+
+// DigestScheme splits an algorithm-prefixed id ("sha1:<hex>") into the
+// algorithm name and its hex digest so the receiver can verify an uploaded
+// archive with the matching digest. A legacy random id carries no digest and
+// returns "" with a nil error. Unsupported algorithms are rejected.
+func DigestScheme(id string) (scheme, sum string, err error) {
+	i := strings.IndexByte(id, ':')
+	if i < 0 {
+		return "", "", nil // legacy random id: no digest
+	}
+	if i == 0 {
+		return "", "", fmt.Errorf("invalid digest scheme in bundle id %q", id)
+	}
+	scheme = id[:i]
+	sum = id[i+1:]
+	if scheme != "sha1" && scheme != "sha256" {
+		return "", "", fmt.Errorf("unsupported digest algorithm %q in bundle id (want sha1 or sha256)", scheme)
+	}
+	wantLen := 40
+	if scheme == "sha256" {
+		wantLen = 64
+	}
+	if len(sum) != wantLen || !hexRe.MatchString(sum) {
+		return "", "", fmt.Errorf("invalid %s digest in bundle id %q", scheme, id)
+	}
+	return scheme, sum, nil
+}
+
+// VerifyArchiveDigest checks the id's digest scheme against the archive bytes.
+func VerifyArchiveDigest(id string, archive []byte) error {
+	scheme, want, err := DigestScheme(id)
+	if err != nil {
+		return err
+	}
+	if scheme == "" || want == "" {
+		return nil // legacy id: no content digest to check
+	}
+	var got string
+	switch scheme {
+	case "sha1":
+		sum := sha1.Sum(archive)
+		got = hex.EncodeToString(sum[:])
+	case "sha256":
+		sum := sha256.Sum256(archive)
+		got = hex.EncodeToString(sum[:])
+	default:
+		return fmt.Errorf("unsupported digest algorithm %q", scheme)
+	}
+	if got != want {
+		return fmt.Errorf("archive digest mismatch: id says %s:%s, archive is %s:%s", scheme, want, scheme, got)
+	}
+	return nil
 }
 
 // CleanPath normalizes and validates an in-bundle relative path.
@@ -90,12 +181,20 @@ func CleanPath(p string) (string, error) {
 	return clean, nil
 }
 
-// ValidID reports whether id is an acceptable bundle id.
-func ValidID(id string) bool { return idRe.MatchString(id) }
+// ValidID reports whether id is an acceptable bundle id. Content ids are
+// "<algorithm>:<hex>" and only the supported algorithms accepted by
+// DigestScheme are allowed; anything else is a legacy plain id (no colon).
+func ValidID(id string) bool {
+	if strings.Contains(id, ":") {
+		_, _, err := DigestScheme(id)
+		return err == nil
+	}
+	return idRe.MatchString(id)
+}
 
 // Validate checks the metadata before any upload is accepted.
 func (m Meta) Validate() error {
-	if !idRe.MatchString(m.ID) {
+	if !ValidID(m.ID) {
 		return fmt.Errorf("invalid bundle id %q", m.ID)
 	}
 	if !validKinds[m.Kind] {
@@ -191,11 +290,11 @@ func MetaFile() string {
 // Add stages the given files or directories (by basename) into the local
 // bundle and updates bundle-meta. It is a pure local operation.
 func Add(kind string, paths []string) (Meta, error) {
-	return AddTo(Dir(), MetaFile(), kind, paths, nil)
+	return AddTo(Dir(), MetaFile(), kind, paths)
 }
 
-// AddTo is Add with an explicit bundle/meta path and optional deploy params.
-func AddTo(dir, metaPath, kind string, paths []string, deploy *DeployParams) (Meta, error) {
+// AddTo is Add with an explicit bundle/meta path.
+func AddTo(dir, metaPath, kind string, paths []string) (Meta, error) {
 	if !validKinds[kind] {
 		return Meta{}, fmt.Errorf("invalid bundle kind %q", kind)
 	}
@@ -216,10 +315,8 @@ func AddTo(dir, metaPath, kind string, paths []string, deploy *DeployParams) (Me
 		}
 	}
 	if meta.ID == "" {
-		meta = Meta{ID: NewID(), Kind: kind, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
-	}
-	if deploy != nil {
-		meta.Deploy = deploy
+		// Local staging id; push replaces it with the archive content id.
+		meta = Meta{ID: "staging-" + NewID(), Kind: kind, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return Meta{}, err
@@ -338,7 +435,12 @@ func WriteArchive(dir string, meta Meta, w io.Writer) error {
 	if err := meta.Validate(); err != nil {
 		return err
 	}
+	// Deterministic archive: files are already sorted by path, tar headers
+	// carry no timestamps and gzip writes no header timestamp, so the same
+	// file set always produces identical bytes (the archive sha1 is the
+	// bundle id, written as sha1:<hex>).
 	gw := gzip.NewWriter(w)
+	gw.ModTime = time.Time{}
 	tw := tar.NewWriter(gw)
 	for _, f := range meta.Files {
 		src := filepath.Join(dir, filepath.FromSlash(f.Path))

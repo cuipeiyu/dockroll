@@ -231,6 +231,13 @@ func TestRenderServerLinesEmptyUsesDisabledPlaceholder(t *testing.T) {
 	if !strings.Contains(full, "127.0.0.1:1 down;") || !strings.Contains(full, "keepalive 16;") {
 		t.Fatalf("empty upstream file = %q", full)
 	}
+	// The in-place renderer (used by spliceManaged for existing files) must
+	// emit the same placeholder, otherwise clearing the last server would
+	// write an upstream block nginx -t rejects.
+	inPlace := string((&Manager{}).RenderUpstream("api", nil, 16))
+	if !strings.Contains(inPlace, "127.0.0.1:1 down;") {
+		t.Fatalf("empty in-place render must keep a disabled placeholder, got %q", inPlace)
+	}
 }
 
 func TestWriteUpstreamMirrorsToSecondDir(t *testing.T) {

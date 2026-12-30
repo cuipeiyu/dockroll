@@ -1,0 +1,21 @@
+services:
+  web:
+    # deploy push always takes the image from here (no --image flag). The
+    # workflow edits the tag to ghcr.io/<owner>/dockroll-deploy-push:<sha>
+    # before pushing, so every commit yields a new image.
+    image: ghcr.io/OWNER/dockroll-deploy-push:latest
+    # Extra files referenced by the compose (like this .env) must be staged in
+    # the same bundle: `dockroll deploy add ./docker-compose.yml ./.env`.
+    # Variables from .env are injected by `docker compose` at runtime.
+    env_file:
+      - .env
+    environment:
+      APP_VERSION: dev
+      BUILD_TIME: unknown
+    ports:
+      - "8080:8080"
+
+x-dockroll:
+  port: 8080
+  health_path: /healthz
+  strategy: singleton

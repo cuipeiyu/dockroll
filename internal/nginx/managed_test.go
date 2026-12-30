@@ -9,11 +9,10 @@ import (
 
 func TestManagedComposeMountsActiveDir(t *testing.T) {
 	nc := config.Nginx{
-		Image:      "nginx:stable-alpine",
-		RootDir:    "/var/lib/dockroll/nginx",
-		SecretsDir: "/var/lib/dockroll/secrets",
-		HTTPPort:   80,
-		HTTPSPort:  443,
+		Image:     "nginx:stable-alpine",
+		RootDir:   "/var/lib/dockroll/nginx",
+		HTTPPort:  80,
+		HTTPSPort: 443,
 	}
 	compose := string(managedComposeYAML(nc, "/var/lib/dockroll/nginx/cfg1"))
 	for _, want := range []string{
@@ -23,15 +22,14 @@ func TestManagedComposeMountsActiveDir(t *testing.T) {
 		`- "80:80"`,
 		`- "443:443"`,
 		`"/var/lib/dockroll/nginx/cfg1:/etc/nginx:ro"`,
-		`"/var/lib/dockroll/secrets:/etc/nginx-secrets:ro"`,
 		"name: dockroll",
 	} {
 		if !strings.Contains(compose, want) {
 			t.Fatalf("managed compose missing %q:\n%s", want, compose)
 		}
 	}
-	if strings.Contains(compose, "bootstrap") || strings.Contains(compose, "conf.d:ro") {
-		t.Fatalf("managed compose must not mount bootstrap/conf.d:\n%s", compose)
+	if strings.Contains(compose, "bootstrap") || strings.Contains(compose, "conf.d:ro") || strings.Contains(compose, "nginx-secrets") {
+		t.Fatalf("managed compose must not mount bootstrap/conf.d/secrets:\n%s", compose)
 	}
 
 	nc.Container = "edge-nginx"

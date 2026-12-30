@@ -6,8 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,12 +35,10 @@ func newTestManager(t *testing.T, extra func(o *Options)) (*Manager, *[]string) 
 		DataDir:     tmp,
 		RootDir:     filepath.Join(tmp, "nginx"),
 		UploadsDir:  filepath.Join(tmp, "uploads"),
-		SecretsDir:  filepath.Join(tmp, "secrets"),
 		Image:       "nginx:stable-alpine",
 		Keepalive:   16,
 		MaxFails:    2,
 		FailTimeout: 10,
-		CheckRetry:  10 * time.Millisecond,
 		ValidateDir: func(ctx context.Context, dir string) error { return nil },
 		SwitchDir: func(ctx context.Context, dir string) error {
 			switched = append(switched, filepath.Base(dir))
@@ -134,7 +130,7 @@ func TestApplyUploadGeneratesTreeAndUpstreams(t *testing.T) {
 		"upstreams/client-server.conf": seed,
 		"static/hi.txt":                "hi",
 	})
-	res, err := m.ApplyUpload(context.Background(), meta.ID, nil)
+	res, err := m.ApplyUpload(context.Background(), meta.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +185,7 @@ func TestApplyUploadFailureKeepsActiveConfig(t *testing.T) {
 	})
 	oldID := m.ActiveID()
 	meta := stageUpload(t, m, map[string]string{"conf.d/a.conf": "server {}"})
-	if _, err := m.ApplyUpload(context.Background(), meta.ID, nil); err == nil || !strings.Contains(err.Error(), "nginx -t failed") {
+	if _, err := m.ApplyUpload(context.Background(), meta.ID); err == nil || !strings.Contains(err.Error(), "nginx -t failed") {
 		t.Fatalf("expected validation error, got %v", err)
 	}
 	if m.ActiveID() != oldID {
@@ -200,30 +196,6 @@ func TestApplyUploadFailureKeepsActiveConfig(t *testing.T) {
 	}
 	if len(*switched) != 0 {
 		t.Fatalf("switch must not run on validation failure: %v", *switched)
-	}
-}
-
-func TestApplyUploadCheckFailureRevertsSwitch(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadGateway)
-	}))
-	defer srv.Close()
-	m, switched := newTestManager(t, func(o *Options) {
-		o.CheckRetry = 5 * time.Millisecond
-	})
-	oldID := m.ActiveID()
-	meta := stageUpload(t, m, map[string]string{"conf.d/a.conf": "server {}"})
-	if _, err := m.ApplyUpload(context.Background(), meta.ID, []string{srv.URL}); err == nil || !strings.Contains(err.Error(), "health check") {
-		t.Fatalf("expected health check error, got %v", err)
-	}
-	if m.ActiveID() != oldID {
-		t.Fatalf("active changed to %q", m.ActiveID())
-	}
-	if len(*switched) != 2 || (*switched)[0] != meta.ID || (*switched)[1] != oldID {
-		t.Fatalf("expected switch new then revert old, got %v", *switched)
-	}
-	if _, err := os.Stat(filepath.Join(m.Root(), meta.ID)); !os.IsNotExist(err) {
-		t.Fatalf("failed target dir should be removed: %v", err)
 	}
 }
 
@@ -245,36 +217,19 @@ func TestValidateMetaRules(t *testing.T) {
 	if err := m.ValidateMeta(mk("stray.conf")); err == nil || !strings.Contains(err.Error(), "no nginx.conf") {
 		t.Fatalf("expected stray conf rejection, got %v", err)
 	}
-	if err := m.ValidateMeta(mk("secrets/a.key", "nginx.conf")); err == nil || !strings.Contains(err.Error(), "reserved") {
-		t.Fatalf("expected secrets rejection, got %v", err)
+	// Any top-level directory (including "secrets") is allowed in a bundle.
+	if err := m.ValidateMeta(mk("secrets/a.key", "nginx.conf")); err != nil {
+		t.Fatalf("bundle with secrets/ dir rejected: %v", err)
 	}
 	if err := m.ValidateMeta(mk("upstreams/not-a-seed.txt", "nginx.conf")); err == nil {
 		t.Fatal("expected invalid seed path rejection")
 	}
 }
 
-func TestPutSecretMode(t *testing.T) {
-	m, _ := newTestManager(t, nil)
-	if _, err := m.PutSecret("tls/api.key", strings.NewReader("PRIVATE")); err != nil {
-		t.Fatal(err)
-	}
-	fi, err := os.Stat(filepath.Join(m.SecretsDir(), "tls", "api.key"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("mode = %v", fi.Mode().Perm())
-	}
-}
-
 func TestApplyUploadKeepsCandidateWhenRevertFails(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadGateway)
-	}))
-	defer srv.Close()
 	calls := 0
 	m, _ := newTestManager(t, func(o *Options) {
-		o.CheckRetry = 5 * time.Millisecond
+		o.WaitUp = func(ctx context.Context) error { return errors.New("nginx not up") }
 		o.SwitchDir = func(ctx context.Context, dir string) error {
 			calls++
 			if calls == 1 {
@@ -285,7 +240,7 @@ func TestApplyUploadKeepsCandidateWhenRevertFails(t *testing.T) {
 	})
 	oldID := m.ActiveID()
 	meta := stageUpload(t, m, map[string]string{"conf.d/a.conf": "server {}"})
-	_, err := m.ApplyUpload(context.Background(), meta.ID, []string{srv.URL})
+	_, err := m.ApplyUpload(context.Background(), meta.ID)
 	if err == nil || !strings.Contains(err.Error(), "reverting") {
 		t.Fatalf("expected revert failure, got %v", err)
 	}
@@ -346,10 +301,8 @@ func newHostTestManager(t *testing.T, reload func(ctx context.Context) error) (*
 		DataDir:     tmp,
 		RootDir:     filepath.Join(tmp, "nginx"),
 		UploadsDir:  filepath.Join(tmp, "uploads"),
-		SecretsDir:  filepath.Join(tmp, "secrets"),
 		Image:       "nginx:stable-alpine",
 		Nginx:       config.Nginx{Mode: "host"},
-		CheckRetry:  time.Millisecond,
 		ValidateDir: func(ctx context.Context, dir string) error { return nil },
 	}
 	m := New(opt)
@@ -372,7 +325,7 @@ func TestHostModeApplySyncsAndReverts(t *testing.T) {
 		t.Fatalf("init mutated host config: %q err=%v", b, err)
 	}
 	meta := stageUpload(t, m, map[string]string{"nginx.conf": "new-config\n", "conf.d/app.conf": "server {}\n"})
-	res, err := m.ApplyUpload(context.Background(), meta.ID, nil)
+	res, err := m.ApplyUpload(context.Background(), meta.ID)
 	if err != nil {
 		t.Fatalf("apply: %v", err)
 	}
@@ -402,7 +355,7 @@ func TestHostModeApplySyncsAndReverts(t *testing.T) {
 		return nil
 	})
 	meta2 := stageUpload(t, m, map[string]string{"nginx.conf": "bad-config\n"})
-	if _, err := m.ApplyUpload(context.Background(), meta2.ID, nil); err == nil || !strings.Contains(err.Error(), "reload failed") {
+	if _, err := m.ApplyUpload(context.Background(), meta2.ID); err == nil || !strings.Contains(err.Error(), "reload failed") {
 		t.Fatalf("expected reload failure, got %v", err)
 	}
 	if b, err := os.ReadFile(filepath.Join(hostDir, "nginx.conf")); err != nil || string(b) != "new-config\n" {
@@ -434,7 +387,7 @@ func TestDiscardUploadRemovesBundleData(t *testing.T) {
 func TestHostModeInjectsHostDefaultNginxConf(t *testing.T) {
 	m, hostDir, _ := newHostTestManager(t, func(ctx context.Context) error { return nil })
 	meta := stageUpload(t, m, map[string]string{"conf.d/a.conf": "server {}\n"})
-	if _, err := m.ApplyUpload(context.Background(), meta.ID, nil); err != nil {
+	if _, err := m.ApplyUpload(context.Background(), meta.ID); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 	hostConf, err := os.ReadFile(filepath.Join(hostDir, "nginx.conf"))
@@ -517,7 +470,7 @@ func TestHostModeSnapshotPreservesSymlinks(t *testing.T) {
 		return nil
 	})
 	meta := stageUpload(t, m, map[string]string{"nginx.conf": "new\n"})
-	if _, err := m.ApplyUpload(context.Background(), meta.ID, nil); err == nil {
+	if _, err := m.ApplyUpload(context.Background(), meta.ID); err == nil {
 		t.Fatal("expected first reload to fail")
 	}
 	link := filepath.Join(hostDir, "sites-enabled", "default")

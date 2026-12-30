@@ -130,6 +130,14 @@ if [ "$UNINSTALL" -eq 1 ]; then
 	fi
 	rm -f "$BIN_PATH" "$AGENT_BIN_PATH" "$NGINX_INCLUDE_FILE"
 	printf '%s\n' "dockroll uninstalled (kept $CONFIG_DIR and $DATA_DIR)"
+	printf '%s\n' "Still on the host on purpose (remove manually if unwanted):"
+	if id -u dockroll >/dev/null 2>&1; then
+		printf '%s\n' "  - system user 'dockroll' (and its /home/dockroll/.ssh if created)"
+	fi
+	if [ -d "$NGINX_UPSTREAM_DIR" ]; then
+		printf '%s\n' "  - $NGINX_UPSTREAM_DIR (written upstreams); host-mode /etc/nginx is not restored either"
+	fi
+	printf '%s\n' "  - running slots / the managed nginx container, if any (docker compose projects dockroll_*)"
 	exit 0
 fi
 
@@ -364,11 +372,11 @@ if [ ! -f "$CONFIG_FILE" ]; then
 #   # container: dockroll-nginx   # managed container name
 #   # network: dockroll           # managed network name
 #   # root_dir: /var/lib/dockroll/nginx
-#   # secrets_dir: /var/lib/dockroll/secrets
 #   # http_port: 80
 #   # https_port: 443
 # defaults:
 #   health_path: /healthz
+#   container_port: 0
 #   canary_seconds: 120
 #   weight_new: 9
 #   weight_old: 1
@@ -377,6 +385,10 @@ if [ ! -f "$CONFIG_FILE" ]; then
 #   max_fails: 2
 #   fail_timeout: 10
 #   keepalive: 16
+# services:                       # per-service overrides over x-dockroll
+#   api:
+#     container_port: 80
+#     health_path: /healthz
 YAML
 	printf '%s\n' "Config template written: $CONFIG_FILE"
 fi
@@ -501,7 +513,7 @@ cat <<EOF
    proxy_pass http://dockroll_<service>;   # '-' in service names becomes '_', e.g. api-gateway → dockroll_api_gateway
 4) Deploy and manage:
    dockroll deploy add ./docker-compose.yml
-   dockroll deploy push api --image nginx:alpine --wait
+   dockroll deploy push
    dockroll services
    dockroll status api
    dockroll logs api                 # current slot's deploy.log; --full for the full operation log
@@ -512,5 +524,5 @@ cat <<EOF
      command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@host
    then from CI:
      dockroll deploy add ./docker-compose.yml
-     dockroll deploy push api --image ghcr.io/me/api:\$SHA --host dockroll@this-host --wait
+     dockroll deploy push --host dockroll@this-host
 EOF

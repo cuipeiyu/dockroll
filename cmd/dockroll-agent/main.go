@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"github.com/cuipeiyu/dockroll/internal/agent"
+	"github.com/cuipeiyu/dockroll/internal/bundle"
+	"github.com/cuipeiyu/dockroll/internal/compose"
 	"github.com/cuipeiyu/dockroll/internal/config"
 	"github.com/cuipeiyu/dockroll/internal/deployer"
 	"github.com/cuipeiyu/dockroll/internal/docker"
@@ -169,7 +171,7 @@ func runServe(args []string) {
 		}
 	}
 
-	if err := deployer.CheckCompose(ctx); err != nil {
+	if err := deployer.CheckCompose(ctx, dk.WithHost()); err != nil {
 		fatalf("%v", err)
 	}
 
@@ -178,12 +180,12 @@ func runServe(args []string) {
 		DataDir:     dataDir,
 		RootDir:     cfg.Nginx.RootDir,
 		UploadsDir:  filepath.Join(dataDir, "uploads"),
-		SecretsDir:  cfg.Nginx.SecretsDir,
 		Image:       cfg.Nginx.Image,
 		Keepalive:   cfg.Defaults.Keepalive,
 		MaxFails:    cfg.Defaults.MaxFails,
 		FailTimeout: cfg.Defaults.FailTimeout,
 		Nginx:       cfg.Nginx,
+		DockerHost:  cfg.DockerHost,
 		Log:         logger,
 	})
 	if err := ncMgr.Init(ctx); err != nil {
@@ -191,7 +193,7 @@ func runServe(args []string) {
 	}
 	managed := strings.EqualFold(strings.TrimSpace(cfg.Nginx.Mode), "managed")
 	if managed {
-		mnc, merr := nginx.EnsureManaged(ctx, cfg.Nginx, dataDir, ncMgr.ActiveDir(), logger)
+		mnc, merr := nginx.EnsureManaged(ctx, cfg.Nginx, dataDir, ncMgr.ActiveDir(), cfg.DockerHost, logger)
 		if merr != nil {
 			fatalf("managed nginx: %v", merr)
 		}
@@ -290,28 +292,29 @@ func runServe(args []string) {
 	}
 	// Uploads referenced by still-queued tasks survive a restart; anything
 	// else with leftover metadata (interrupted apply, failed deploy) is stale.
-	pendingUploads := map[string]bool{}
-	if queued, qerr := st.QueuedTasks(); qerr == nil {
-		for i := range queued {
-			var p struct {
-				ID string `json:"id"`
-			}
-			if json.Unmarshal([]byte(queued[i].Payload), &p) == nil && p.ID != "" {
-				pendingUploads[p.ID] = true
+	queuedUploadIDs := func() map[string]bool {
+		pending := map[string]bool{}
+		if queued, qerr := st.QueuedTasks(); qerr == nil {
+			for i := range queued {
+				var p struct {
+					ID string `json:"id"`
+				}
+				if json.Unmarshal([]byte(queued[i].Payload), &p) == nil && p.ID != "" {
+					pending[p.ID] = true
+				}
 			}
 		}
+		return pending
 	}
-	ncMgr.ReconcileUploads(pendingUploads, keepUploads())
 	w := worker.New(st, map[string]worker.Handler{
 		"nginx-apply": func(tctx context.Context, task *store.Task) (string, error) {
 			var p struct {
-				ID     string   `json:"id"`
-				Checks []string `json:"checks"`
+				ID string `json:"id"`
 			}
 			if err := json.Unmarshal([]byte(task.Payload), &p); err != nil {
 				return "parse payload", err
 			}
-			res, err := ncMgr.ApplyUpload(tctx, p.ID, p.Checks)
+			res, err := ncMgr.ApplyUpload(tctx, p.ID)
 			if err != nil {
 				ncMgr.DiscardUpload(p.ID)
 				return "apply nginx config", err
@@ -320,9 +323,7 @@ func runServe(args []string) {
 		},
 		"deploy": func(tctx context.Context, task *store.Task) (string, error) {
 			var p struct {
-				ID      string `json:"id"`
-				Service string `json:"service"`
-				Image   string `json:"image"`
+				ID string `json:"id"`
 			}
 			if err := json.Unmarshal([]byte(task.Payload), &p); err != nil {
 				return "parse payload", err
@@ -347,12 +348,18 @@ func runServe(args []string) {
 			if rerr != nil {
 				return "load compose", fmt.Errorf("compose file not found in deploy bundle %s: %w", p.ID, rerr)
 			}
-			jobID, busy, derr := dep.Deploy(p.Service, p.Image, string(src), workdir)
+			// The primary service name and image always come from the compose
+			// file; the deploy payload carries no overrides.
+			parsed, perr := compose.Parse(src)
+			if perr != nil {
+				return "parse compose", perr
+			}
+			jobID, busy, derr := dep.Deploy(parsed.Primary, "", string(src), workdir)
 			if derr != nil {
 				return "enqueue deploy", derr
 			}
 			if busy {
-				return "enqueue deploy", fmt.Errorf("a deployment is already in progress for service %s", p.Service)
+				return "enqueue deploy", fmt.Errorf("a deployment is already in progress for service %s", parsed.Primary)
 			}
 			_ = st.SetTaskResult(task.ID, jobID)
 			status, step, errMsg, detached, werr := dep.WaitDeploymentDetached(tctx, jobID)
@@ -370,9 +377,46 @@ func runServe(args []string) {
 			return step, nil
 		},
 	}, logger)
+	scanWake := make(chan struct{}, 1)
+	// A verified nginx upload is applied by the async worker. The upload
+	// request only verifies and stores the bundle; this scan is what turns a
+	// verified bundle into a queued nginx-apply task.
+	enqueueVerified := func() {
+		for _, meta := range ncMgr.ClaimVerifiedUploads() {
+			payload, _ := json.Marshal(map[string]any{"id": meta.ID})
+			if err := st.CreateTask(bundle.NewID(), "nginx-apply", string(payload)); err != nil {
+				logger.Warn("enqueue verified nginx upload", "bundle", meta.ID, "err", err)
+				ncMgr.UnclaimUpload(meta.ID)
+				continue
+			}
+			w.Notify()
+		}
+	}
+	enqueueVerified()
+	ncMgr.ReconcileUploads(queuedUploadIDs(), keepUploads())
 	go w.Run(ctx)
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-scanWake:
+			case <-ticker.C:
+			}
+			enqueueVerified()
+		}
+	}()
+	notify := func() {
+		w.Notify()
+		select {
+		case scanWake <- struct{}{}:
+		default:
+		}
+	}
 
-	handler := server.New(st, dep, ncMgr, w.Notify, logger, version)
+	handler := server.New(st, dep, ncMgr, notify, logger, version)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,

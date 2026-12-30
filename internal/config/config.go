@@ -5,7 +5,6 @@ package config
 import (
 	"fmt"
 	"net"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -45,11 +44,10 @@ type Nginx struct {
 	ValidateCommand string `yaml:"validate_command"`
 	// RootDir holds one working directory per pushed nginx config id; the
 	// active directory is bind-mounted at /etc/nginx in managed mode.
-	RootDir    string `yaml:"root_dir"`
-	Image      string `yaml:"image"`
-	SecretsDir string `yaml:"secrets_dir"`
-	HTTPPort   int    `yaml:"http_port"`
-	HTTPSPort  int    `yaml:"https_port"`
+	RootDir   string `yaml:"root_dir"`
+	Image     string `yaml:"image"`
+	HTTPPort  int    `yaml:"http_port"`
+	HTTPSPort int    `yaml:"https_port"`
 }
 
 type Service struct {
@@ -97,12 +95,11 @@ func defaults() *Config {
 			Keepalive:     16,
 		},
 		Nginx: Nginx{
-			Mode:       "auto",
-			Image:      "nginx:stable-alpine",
-			RootDir:    "/var/lib/dockroll/nginx",
-			SecretsDir: "/var/lib/dockroll/secrets",
-			HTTPPort:   80,
-			HTTPSPort:  443,
+			Mode:      "auto",
+			Image:     "nginx:stable-alpine",
+			RootDir:   "/var/lib/dockroll/nginx",
+			HTTPPort:  80,
+			HTTPSPort: 443,
 		},
 	}
 }
@@ -199,9 +196,6 @@ func (c *Config) normalize() {
 	if strings.TrimSpace(c.Nginx.Image) == "" {
 		c.Nginx.Image = def.Nginx.Image
 	}
-	if strings.TrimSpace(c.Nginx.SecretsDir) == "" {
-		c.Nginx.SecretsDir = def.Nginx.SecretsDir
-	}
 	if c.Nginx.HTTPPort <= 0 {
 		c.Nginx.HTTPPort = def.Nginx.HTTPPort
 	}
@@ -251,18 +245,6 @@ func ParsePortPool(spec string) ([]int, error) {
 	return ports, nil
 }
 
-// LoopbackAddr rewrites a listen address into one reachable from this host.
-func LoopbackAddr(listen string) string {
-	host, port, err := net.SplitHostPort(strings.TrimSpace(listen))
-	if err != nil {
-		return strings.TrimSpace(listen)
-	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		host = "127.0.0.1"
-	}
-	return net.JoinHostPort(host, port)
-}
-
 // IsLoopbackHost reports whether host is a local address (loopback IP or
 // localhost). An empty host means "all interfaces", which is not loopback.
 func IsLoopbackHost(host string) bool {
@@ -302,24 +284,6 @@ func (c *Config) ValidateServer() error {
 	case "", "auto", "host", "managed":
 	default:
 		return fmt.Errorf("nginx.mode %q is not supported (want auto, host or managed; external nginx containers are not managed by dockroll)", c.Nginx.Mode)
-	}
-	return nil
-}
-
-// ValidateURL checks an explicit --url endpoint. Direct TCP is loopback-only:
-// the API is unauthenticated, so remote targets must go through SSH
-// (dockroll --host user@host).
-func ValidateURL(base string) error {
-	u, err := url.Parse(base)
-	if err != nil || u.Host == "" {
-		return fmt.Errorf("invalid control URL %q: need http://host:port", base)
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("invalid control URL %q: unsupported scheme %q (need http)", base, u.Scheme)
-	}
-	if !IsLoopbackHost(u.Hostname()) {
-		return fmt.Errorf("non-loopback control URL %s is not supported (the TCP API has no authentication); "+
-			"use --host user@host over SSH instead", base)
 	}
 	return nil
 }

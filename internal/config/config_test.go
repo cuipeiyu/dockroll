@@ -78,25 +78,3 @@ func TestValidateServer(t *testing.T) {
 		}
 	}
 }
-
-func TestValidateURL(t *testing.T) {
-	cases := []struct {
-		url     string
-		wantErr bool
-	}{
-		{"http://127.0.0.1:7333", false},
-		{"http://localhost:7333", false},
-		{"http://[::1]:7333", false},
-		{"http://10.0.0.5:7333", true},
-		{"https://10.0.0.5:7333", true},
-		{"https://deploy.example.com:7333", true},
-		{"ftp://127.0.0.1:7333", true},
-		{"not a url", true},
-	}
-	for _, tc := range cases {
-		err := ValidateURL(tc.url)
-		if (err != nil) != tc.wantErr {
-			t.Fatalf("url=%q err=%v wantErr=%v", tc.url, err, tc.wantErr)
-		}
-	}
-}

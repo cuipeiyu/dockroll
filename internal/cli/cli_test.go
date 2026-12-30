@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -43,8 +42,20 @@ const fixtureServices = `{"services":[{
   "slot_dir":"/tmp/dockroll-slots/api-30001"
 }]}`
 
+// useServer points the CLI client factory at a local test server; the CLI
+// itself only talks to the control socket or SSH.
+func useServer(t *testing.T, srv *httptest.Server) {
+	t.Helper()
+	old := apiClientFactory
+	apiClientFactory = func(string, string) (*apiClient, error) {
+		return &apiClient{base: srv.URL, hc: &http.Client{Timeout: 5 * time.Second}}, nil
+	}
+	t.Cleanup(func() { apiClientFactory = old })
+}
+
 func runCLI(t *testing.T, stdin string, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
+	t.Setenv("DOCKROLL_SSH_HOST", "")
 	var out, errb bytes.Buffer
 	code = Run(args, "test", strings.NewReader(stdin), &out, &errb)
 	return code, out.String(), errb.String()
@@ -56,19 +67,11 @@ func TestNewAPIClientFromConfig(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	c, err := newAPIClient(cfg, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.base != "http://127.0.0.1:9123" {
-		t.Fatalf("base=%q", c.base)
-	}
-	c, err = newAPIClient(cfg, "127.0.0.1:7777/", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.base != "http://127.0.0.1:7777" {
-		t.Fatalf("override: base=%q", c.base)
+	t.Setenv("DOCKROLL_SSH_HOST", "")
+	// No control socket and no remote host: the CLI refuses instead of
+	// falling back to a TCP endpoint.
+	if _, err := newAPIClient(cfg, ""); err == nil || !strings.Contains(err.Error(), "control socket") {
+		t.Fatalf("missing socket should be an error, got %v", err)
 	}
 }
 
@@ -91,26 +94,13 @@ func TestNewAPIClientUsesControlSocketByDefault(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	c, err := newAPIClient(cfg, "", "")
+	t.Setenv("DOCKROLL_SSH_HOST", "")
+	c, err := newAPIClient(cfg, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.base != "http://dockroll.internal" {
 		t.Fatalf("socket client: base=%q", c.base)
-	}
-
-	// An explicit --url also keeps using TCP.
-	c, err = newAPIClient(cfg, "http://127.0.0.1:8888", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.base != "http://127.0.0.1:8888" {
-		t.Fatalf("explicit --url: base=%q", c.base)
-	}
-
-	// A non-loopback target is refused: remote daemons are reached via --host SSH.
-	if _, err := newAPIClient(cfg, "http://10.0.0.5:7333", ""); err == nil || !strings.Contains(err.Error(), "SSH") {
-		t.Fatalf("remote --url should be refused: %v", err)
 	}
 }
 
@@ -123,8 +113,9 @@ func TestServicesTableAndJSON(t *testing.T) {
 		_, _ = w.Write([]byte(fixtureServices))
 	}))
 	defer srv.Close()
+	useServer(t, srv)
 
-	code, out, errb := runCLI(t, "", "services", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	code, out, errb := runCLI(t, "", "services", "--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" {
 		t.Fatalf("code=%d stderr=%q", code, errb)
 	}
@@ -134,7 +125,7 @@ func TestServicesTableAndJSON(t *testing.T) {
 		}
 	}
 
-	code, out, errb = runCLI(t, "", "services", "--json", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	code, out, errb = runCLI(t, "", "services", "--json", "--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" {
 		t.Fatalf("json: code=%d stderr=%q", code, errb)
 	}
@@ -148,9 +139,10 @@ func TestStatus(t *testing.T) {
 		_, _ = w.Write([]byte(fixtureServices))
 	}))
 	defer srv.Close()
+	useServer(t, srv)
 
 	// positional first, flag after: flags are accepted anywhere.
-	code, out, errb := runCLI(t, "", "status", "api", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	code, out, errb := runCLI(t, "", "status", "api", "--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" {
 		t.Fatalf("code=%d stderr=%q", code, errb)
 	}
@@ -160,12 +152,12 @@ func TestStatus(t *testing.T) {
 		}
 	}
 
-	code, out, _ = runCLI(t, "", "status", "api", "--json", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	code, out, _ = runCLI(t, "", "status", "api", "--json", "--config", "/nonexistent/config.yaml")
 	if code != 0 || !strings.Contains(out, `"name": "api"`) {
 		t.Fatalf("status --json: code=%d out=%s", code, out)
 	}
 
-	code, _, errb = runCLI(t, "", "status", "missing", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	code, _, errb = runCLI(t, "", "status", "missing", "--config", "/nonexistent/config.yaml")
 	if code != 1 || !strings.Contains(errb, "not found") {
 		t.Fatalf("missing status: code=%d stderr=%q", code, errb)
 	}
@@ -182,106 +174,6 @@ func TestDeployUnknownSubcommand(t *testing.T) {
 	}
 }
 
-func TestDeployPushWaitFollowsBackgroundJob(t *testing.T) {
-	old := pollInterval
-	pollInterval = time.Millisecond
-	defer func() { pollInterval = old }()
-
-	var calls int32
-	var lastMeta bundle.Meta
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/internal/uploads":
-			body, _ := io.ReadAll(r.Body)
-			_ = json.Unmarshal(body, &lastMeta)
-			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","kind":"deploy","status":"pending-upload"}`))
-		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/internal/uploads/"):
-			_, _ = io.Copy(io.Discard, r.Body)
-			w.WriteHeader(http.StatusAccepted)
-			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","task_id":"t1","kind":"deploy","status":"queued"}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/internal/tasks/t1":
-			// The queue task finishes once the canary window starts; the
-			// deployment job keeps running in the background.
-			_, _ = w.Write([]byte(`{"task_id":"t1","kind":"deploy","status":"succeeded","step":"canary running (job j99)","result":"j99"}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/internal/jobs/j99":
-			if atomic.AddInt32(&calls, 1) == 1 {
-				_, _ = w.Write([]byte(`{"job_id":"j99","service":"api","image":"app:2","status":"running","step":"canary","created_at":"t0"}`))
-				return
-			}
-			_, _ = w.Write([]byte(`{"job_id":"j99","service":"api","image":"app:2","status":"succeeded","step":"done","created_at":"t0","finished_at":"t1"}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
-	tmp := t.TempDir()
-	t.Setenv("DOCKROLL_BUNDLE_DIR", filepath.Join(tmp, "bundle"))
-	t.Setenv("DOCKROLL_BUNDLE_META", filepath.Join(tmp, "bundle-meta"))
-	compose := filepath.Join(tmp, "docker-compose.yml")
-	if err := os.WriteFile(compose, []byte("services:\n  api:\n    image: app:1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	code, out, errb := runCLI(t, "", "deploy", "add", compose, "--config", "/nonexistent/config.yaml")
-	if code != 0 || errb != "" {
-		t.Fatalf("add: code=%d stderr=%q", code, errb)
-	}
-	code, out, errb = runCLI(t, "", "deploy", "push", "api", "--image", "app:2", "--wait",
-		"--url", srv.URL, "--config", "/nonexistent/config.yaml")
-	if code != 0 || errb != "" {
-		t.Fatalf("push wait: code=%d out=%q err=%q", code, out, errb)
-	}
-	if !strings.Contains(out, "step: canary") || !strings.Contains(out, "succeeded (done)") {
-		t.Fatalf("wait output must follow the deployment job:\n%s", out)
-	}
-	if lastMeta.Deploy == nil || lastMeta.Deploy.Service != "api" || lastMeta.Deploy.Image != "app:2" {
-		t.Fatalf("deploy params = %+v", lastMeta.Deploy)
-	}
-}
-
-func TestDeployPushTaskFailureReported(t *testing.T) {
-	old := pollInterval
-	pollInterval = time.Millisecond
-	defer func() { pollInterval = old }()
-
-	var lastMeta bundle.Meta
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/internal/uploads":
-			body, _ := io.ReadAll(r.Body)
-			_ = json.Unmarshal(body, &lastMeta)
-			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","kind":"deploy","status":"pending-upload"}`))
-		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/internal/uploads/"):
-			_, _ = io.Copy(io.Discard, r.Body)
-			w.WriteHeader(http.StatusAccepted)
-			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","task_id":"t2","kind":"deploy","status":"queued"}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/internal/tasks/t2":
-			_, _ = w.Write([]byte(`{"task_id":"t2","kind":"deploy","status":"failed","step":"load compose","error":"no compose"}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
-	tmp := t.TempDir()
-	t.Setenv("DOCKROLL_BUNDLE_DIR", filepath.Join(tmp, "bundle"))
-	t.Setenv("DOCKROLL_BUNDLE_META", filepath.Join(tmp, "bundle-meta"))
-	compose := filepath.Join(tmp, "docker-compose.yml")
-	if err := os.WriteFile(compose, []byte("services:\n  api:\n    image: app:1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if code, _, errb := runCLI(t, "", "deploy", "add", compose, "--config", "/nonexistent/config.yaml"); code != 0 {
-		t.Fatalf("add failed: %q", errb)
-	}
-	code, _, errb := runCLI(t, "", "deploy", "push", "api", "--image", "app:2", "--wait",
-		"--url", srv.URL, "--config", "/nonexistent/config.yaml")
-	if code != 1 || !strings.Contains(errb, "load compose") || !strings.Contains(errb, "no compose") {
-		t.Fatalf("task failure: code=%d stderr=%q", code, errb)
-	}
-}
-
 func TestJob(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/internal/jobs/j9" {
@@ -291,8 +183,9 @@ func TestJob(t *testing.T) {
 		_, _ = w.Write([]byte(`{"job_id":"j9","service":"api","image":"app:2","status":"failed","step":"wait healthy","error":"timeout","created_at":"t0","finished_at":"t1"}`))
 	}))
 	defer srv.Close()
+	useServer(t, srv)
 
-	code, out, errb := runCLI(t, "", "job", "j9", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	code, out, errb := runCLI(t, "", "job", "j9", "--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" {
 		t.Fatalf("code=%d stderr=%q", code, errb)
 	}
@@ -301,7 +194,7 @@ func TestJob(t *testing.T) {
 			t.Fatalf("job output missing %q:\n%s", want, out)
 		}
 	}
-	code, out, _ = runCLI(t, "", "job", "j9", "--json", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	code, out, _ = runCLI(t, "", "job", "j9", "--json", "--config", "/nonexistent/config.yaml")
 	if code != 0 || !strings.Contains(out, `"job_id": "j9"`) {
 		t.Fatalf("job --json: code=%d out=%s", code, out)
 	}
@@ -320,8 +213,9 @@ func TestLogsTailAndFull(t *testing.T) {
 		_, _ = w.Write([]byte(svcJSON))
 	}))
 	defer srv.Close()
+	useServer(t, srv)
 
-	code, out, errb := runCLI(t, "", "logs", "api", "-n", "2", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	code, out, errb := runCLI(t, "", "logs", "api", "-n", "2", "--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" {
 		t.Fatalf("code=%d stderr=%q", code, errb)
 	}
@@ -329,12 +223,12 @@ func TestLogsTailAndFull(t *testing.T) {
 		t.Fatalf("tail output = %q", out)
 	}
 
-	code, out, _ = runCLI(t, "", "logs", "api", "--full", "-n", "0", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	code, out, _ = runCLI(t, "", "logs", "api", "--full", "-n", "0", "--config", "/nonexistent/config.yaml")
 	if code != 0 || out != "full-op-1\nfull-op-2\n" {
 		t.Fatalf("full output: code=%d out=%q", code, out)
 	}
 
-	code, _, errb = runCLI(t, "", "logs", "missing", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	code, _, errb = runCLI(t, "", "logs", "missing", "--config", "/nonexistent/config.yaml")
 	if code != 1 || !strings.Contains(errb, "not found") {
 		t.Fatalf("missing service: code=%d stderr=%q", code, errb)
 	}
@@ -381,7 +275,12 @@ func stubUpgradeHooks(t *testing.T) {
 	origWait := upgradeWait
 	upgradeBinaryPath = filepath.Join(t.TempDir(), "dockroll")
 	upgradeActiveJobs = func(c *apiClient) ([]jobInfo, []taskInfo, error) { return nil, nil, nil }
+	origFactory := apiClientFactory
+	apiClientFactory = func(string, string) (*apiClient, error) {
+		return &apiClient{base: "http://127.0.0.1:7333", hc: &http.Client{Timeout: time.Second}}, nil
+	}
 	t.Cleanup(func() {
+		apiClientFactory = origFactory
 		upgradeBinaryPath = origPath
 		upgradeRun = origRun
 		upgradeActive = origActive
@@ -544,6 +443,7 @@ func TestWaitServiceVersion(t *testing.T) {
 		_, _ = w.Write([]byte(`{"status":"ok","version":"v2"}`))
 	}))
 	defer srv.Close()
+	useServer(t, srv)
 
 	c := &apiClient{base: srv.URL, hc: &http.Client{}}
 	if err := waitServiceVersion(context.Background(), c, "v2", 3*time.Second); err != nil {
@@ -648,36 +548,41 @@ func TestUpgradeActiveQueryFailureDoesNotRestart(t *testing.T) {
 	}
 }
 
-func TestNewAPIClientURLGuards(t *testing.T) {
-	dir := t.TempDir()
-	cfgWith := func(body string) string {
-		p := filepath.Join(dir, "c.yaml")
-		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-	cfg := cfgWith("listen: 127.0.0.1:9123\n")
-
-	// --url overrides listen and defaults to http:// when the scheme is omitted.
-	c, err := newAPIClient(cfg, "127.0.0.1:9555/", "")
-	if err != nil || c.base != "http://127.0.0.1:9555" {
-		t.Fatalf("--url: base=%q err=%v", c.base, err)
+func TestNewAPIClientSSHHostFromEnv(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfg, []byte("listen: 127.0.0.1:9123\ncontrol_socket: /nonexistent/control.sock\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
-	// Direct TCP is loopback-only: remote targets must use --host over SSH.
-	if _, err := newAPIClient(cfg, "http://10.0.0.5:7333", ""); err == nil || !strings.Contains(err.Error(), "SSH") {
-		t.Fatalf("remote --url should be refused: %v", err)
-	}
-	if _, err := newAPIClient(cfg, "ftp://127.0.0.1:7333", ""); err == nil {
-		t.Fatal("unsupported scheme should be refused")
+	// Without --host and without DOCKROLL_SSH_HOST the local control socket is
+	// required.
+	t.Setenv("DOCKROLL_SSH_HOST", "")
+	if _, err := newAPIClient(cfg, ""); err == nil {
+		t.Fatal("missing control socket should fail")
 	}
 
-	// A legacy control_url key in the config is ignored: the CLI derives the
-	// loopback TCP endpoint from listen.
-	c, err = newAPIClient(cfgWith("listen: 127.0.0.1:9123\ncontrol_url: http://127.0.0.1:9555\n"), "", "")
-	if err != nil || c.base != "http://127.0.0.1:9123" {
-		t.Fatalf("legacy control_url: base=%q err=%v", c.base, err)
+	// DOCKROLL_SSH_HOST is the default for --host.
+	t.Setenv("DOCKROLL_SSH_HOST", "deploy@prod")
+	orig := sshDial
+	defer func() { sshDial = orig }()
+	var dialed []string
+	sshDial = func(ctx context.Context, host string, stderr io.Writer) (net.Conn, error) {
+		dialed = append(dialed, host)
+		return nil, errors.New("stub ssh")
+	}
+	c, err := newAPIClient(cfg, "")
+	if err != nil || c.base != "http://dockroll.internal" {
+		t.Fatalf("env host: base=%q err=%v", c.base, err)
+	}
+	_, _, _ = c.do(http.MethodGet, "/healthz", nil, "")
+	// An explicit --host wins over the environment.
+	c, err = newAPIClient(cfg, "ops@other")
+	if err != nil || c.base != "http://dockroll.internal" {
+		t.Fatalf("flag host: base=%q err=%v", c.base, err)
+	}
+	_, _, _ = c.do(http.MethodGet, "/healthz", nil, "")
+	if len(dialed) != 2 || dialed[0] != "deploy@prod" || dialed[1] != "ops@other" {
+		t.Fatalf("ssh hosts dialed = %v", dialed)
 	}
 }
 
@@ -780,8 +685,9 @@ func TestNginxReload(t *testing.T) {
 		_, _ = w.Write([]byte(`{"status":"reloaded"}`))
 	}))
 	defer srv.Close()
+	useServer(t, srv)
 
-	code, out, errb := runCLI(t, "", "nginx", "reload", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	code, out, errb := runCLI(t, "", "nginx", "reload", "--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" || !strings.Contains(out, "validated and reloaded") {
 		t.Fatalf("code=%d out=%q err=%q", code, out, errb)
 	}
@@ -791,7 +697,7 @@ func TestNginxReload(t *testing.T) {
 	}
 }
 
-func TestNginxAddPushStatusSecret(t *testing.T) {
+func TestNginxAddPushStatus(t *testing.T) {
 	var lastQuery string
 	var lastMeta bundle.Meta
 	var lastArchiveEntries map[string]bool
@@ -824,18 +730,16 @@ func TestNginxAddPushStatusSecret(t *testing.T) {
 					lastArchiveEntries[hdr.Name] = true
 				}
 			}
-			w.WriteHeader(http.StatusAccepted)
-			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","task_id":"task123","kind":"nginx-apply","status":"queued"}`))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","kind":"nginx","status":"verified"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/internal/nginx/status":
 			_, _ = w.Write([]byte(`{"active_id":"cfg1","active_dir":"/var/lib/dockroll/nginx/cfg1","tasks":[{"task_id":"task123","kind":"nginx-apply","status":"succeeded","step":"active cfg1"}]}`))
-		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/internal/secrets/"):
-			b, _ := io.ReadAll(r.Body)
-			_, _ = w.Write([]byte(`{"name":"tls/api.key","bytes":` + fmt.Sprintf("%d", len(b)) + `}`))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
+	useServer(t, srv)
 
 	tmp := t.TempDir()
 	t.Setenv("DOCKROLL_BUNDLE_DIR", filepath.Join(tmp, "bundle"))
@@ -853,13 +757,12 @@ func TestNginxAddPushStatusSecret(t *testing.T) {
 		t.Fatalf("add: code=%d out=%q err=%q", code, out, errb)
 	}
 	code, out, errb = runCLI(t, "", "nginx", "push",
-		"--check", "http://127.0.0.1:7333/healthz",
-		"--url", srv.URL, "--config", "/nonexistent/config.yaml")
+		"--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" {
 		t.Fatalf("push: code=%d out=%q err=%q", code, out, errb)
 	}
-	if !strings.Contains(out, "verified") || !strings.Contains(out, "task123") {
-		t.Fatalf("push out=%q", out)
+	if strings.TrimSpace(out) != lastMeta.ID || !strings.HasPrefix(lastMeta.ID, "sha1:") {
+		t.Fatalf("push output must be the bundle sha1 id: out=%q id=%q", out, lastMeta.ID)
 	}
 	if lastMeta.Kind != "nginx" || len(lastMeta.Files) != 1 || lastMeta.Files[0].Path != "conf.d/api.conf" {
 		t.Fatalf("meta = %+v", lastMeta)
@@ -867,19 +770,13 @@ func TestNginxAddPushStatusSecret(t *testing.T) {
 	if !lastArchiveEntries["conf.d/api.conf"] {
 		t.Fatalf("archive entries = %v", lastArchiveEntries)
 	}
-	if !strings.Contains(lastQuery, "check=http%3A%2F%2F127.0.0.1%3A7333%2Fhealthz") {
-		t.Fatalf("check query = %q", lastQuery)
+	if lastQuery != "" {
+		t.Fatalf("nginx push must not send check params, query = %q", lastQuery)
 	}
 
-	code, out, errb = runCLI(t, "", "nginx", "status", "--url", srv.URL, "--config", "/nonexistent/config.yaml")
+	code, out, errb = runCLI(t, "", "nginx", "status", "--config", "/nonexistent/config.yaml")
 	if code != 0 || errb != "" || !strings.Contains(out, "cfg1") || !strings.Contains(out, "task123") {
 		t.Fatalf("status: code=%d out=%q err=%q", code, out, errb)
-	}
-
-	code, out, errb = runCLI(t, "PRIVATE KEY", "nginx", "secret", "put", "tls/api.key",
-		"--url", srv.URL, "--config", "/nonexistent/config.yaml")
-	if code != 0 || errb != "" || !strings.Contains(out, "secret tls/api.key stored (11 bytes)") {
-		t.Fatalf("secret: code=%d out=%q err=%q", code, out, errb)
 	}
 }
 
@@ -901,6 +798,7 @@ func TestDeployAddPushUsesBundle(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
+	useServer(t, srv)
 
 	tmp := t.TempDir()
 	t.Setenv("DOCKROLL_BUNDLE_DIR", filepath.Join(tmp, "bundle"))
@@ -917,13 +815,12 @@ func TestDeployAddPushUsesBundle(t *testing.T) {
 	if code != 0 || errb != "" || !strings.Contains(out, "bundle ") {
 		t.Fatalf("add: code=%d out=%q err=%q", code, out, errb)
 	}
-	code, out, errb = runCLI(t, "", "deploy", "push", "api", "--image", "app:2",
-		"--url", srv.URL, "--config", "/nonexistent/config.yaml")
-	if code != 0 || errb != "" || !strings.Contains(out, "task999") {
+	// Push only uploads and verifies; the image comes from the compose file.
+	t.Setenv("DOCKROLL_SSH_HOST", "")
+	code, out, errb = runCLI(t, "", "deploy", "push", "--json",
+		"--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" || !strings.Contains(out, `"task_id": "task999"`) {
 		t.Fatalf("push: code=%d out=%q err=%q", code, out, errb)
-	}
-	if lastMeta.Deploy == nil || lastMeta.Deploy.Service != "api" || lastMeta.Deploy.Image != "app:2" {
-		t.Fatalf("deploy params = %+v", lastMeta.Deploy)
 	}
 	if len(lastMeta.Files) != 2 {
 		t.Fatalf("files = %+v", lastMeta.Files)
@@ -954,5 +851,59 @@ func TestUpgradeDefersRestartWhenTasksActive(t *testing.T) {
 	}
 	if !upgrader.RestartPending(upgradeBinaryPath) {
 		t.Fatal("restart marker was not written")
+	}
+}
+
+func TestDeployPushRequiresComposeFile(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	useServer(t, srv)
+
+	tmp := t.TempDir()
+	t.Setenv("DOCKROLL_BUNDLE_DIR", filepath.Join(tmp, "bundle"))
+	t.Setenv("DOCKROLL_BUNDLE_META", filepath.Join(tmp, "bundle-meta"))
+	readme := filepath.Join(tmp, "README.md")
+	if err := os.WriteFile(readme, []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errb := runCLI(t, "", "deploy", "add", readme, "--config", "/nonexistent/config.yaml"); code != 0 {
+		t.Fatalf("add failed: %q", errb)
+	}
+	code, _, errb := runCLI(t, "", "deploy", "push", "--config", "/nonexistent/config.yaml")
+	if code != 1 || !strings.Contains(errb, "must contain docker-compose.yml") {
+		t.Fatalf("push without compose: code=%d stderr=%q", code, errb)
+	}
+}
+
+func TestLogsRejectsSSHHostFromEnv(t *testing.T) {
+	t.Setenv("DOCKROLL_SSH_HOST", "dockroll@example.com")
+	var out, errb bytes.Buffer
+	code := Run([]string{"logs", "api", "--config", "/nonexistent/config.yaml"}, "test", strings.NewReader(""), &out, &errb)
+	if code != 1 || !strings.Contains(errb.String(), "without --host") {
+		t.Fatalf("logs with DOCKROLL_SSH_HOST: code=%d stderr=%q", code, errb.String())
+	}
+}
+
+// TestNginxStatusShowsJobID: the plain table shows the task RESULT (the
+// deployment job id) so `dockroll job <job_id>` can be copied from it.
+func TestNginxStatusShowsJobID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/nginx/status" {
+			_, _ = w.Write([]byte(`{"active_id":"sha1:abc","active_dir":"/x","tasks":[{"task_id":"t1","kind":"deploy","status":"succeeded","step":"done","result":"job-42"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	useServer(t, srv)
+
+	code, out, errb := runCLI(t, "", "nginx", "status", "--config", "/nonexistent/config.yaml")
+	if code != 0 || errb != "" {
+		t.Fatalf("nginx status: code=%d out=%q err=%q", code, out, errb)
+	}
+	if !strings.Contains(out, "RESULT") || !strings.Contains(out, "job-42") {
+		t.Fatalf("nginx status table must show the job id in RESULT: %q", out)
 	}
 }

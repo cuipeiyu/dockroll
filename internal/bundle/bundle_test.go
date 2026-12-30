@@ -32,7 +32,7 @@ func TestAddBasenameAndFolderRules(t *testing.T) {
 	meta, err := AddTo(bundleDir, metaPath, "nginx", []string{
 		filepath.Join(src, "a.conf"),
 		filepath.Join(src, "conf.d"),
-	}, nil)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,9 +46,12 @@ func TestAddBasenameAndFolderRules(t *testing.T) {
 	if meta.ID == "" || meta.Kind != "nginx" {
 		t.Fatalf("meta = %+v", meta)
 	}
+	if !ValidID(meta.ID) {
+		t.Fatalf("staging id %q must be valid", meta.ID)
+	}
 	// Second add appends to the same bundle and later entries overwrite.
 	writeFile(t, filepath.Join(src, "a.conf"), "A2")
-	meta2, err := AddTo(bundleDir, metaPath, "nginx", []string{filepath.Join(src, "a.conf")}, nil)
+	meta2, err := AddTo(bundleDir, metaPath, "nginx", []string{filepath.Join(src, "a.conf")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +63,7 @@ func TestAddBasenameAndFolderRules(t *testing.T) {
 		t.Fatalf("overwritten content = %q err=%v", data, err)
 	}
 	// Kind conflict is rejected while a bundle is pending.
-	if _, err := AddTo(bundleDir, metaPath, "deploy", []string{filepath.Join(src, "a.conf")}, nil); err == nil {
+	if _, err := AddTo(bundleDir, metaPath, "deploy", []string{filepath.Join(src, "a.conf")}); err == nil {
 		t.Fatal("expected kind mismatch error")
 	}
 }
@@ -71,7 +74,7 @@ func TestAddRejectsSymlink(t *testing.T) {
 	if err := os.Symlink("/etc/passwd", link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := AddTo(filepath.Join(tmp, "b"), filepath.Join(tmp, "m"), "nginx", []string{link}, nil); err == nil || !strings.Contains(err.Error(), "symlink") {
+	if _, err := AddTo(filepath.Join(tmp, "b"), filepath.Join(tmp, "m"), "nginx", []string{link}); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("expected symlink rejection, got %v", err)
 	}
 }
@@ -82,7 +85,7 @@ func TestArchiveAndVerifyRoundTrip(t *testing.T) {
 	metaPath := filepath.Join(tmp, "bundle-meta")
 	src := filepath.Join(tmp, "src")
 	writeFile(t, filepath.Join(src, "conf.d", "a.conf"), "server {}")
-	meta, err := AddTo(bundleDir, metaPath, "nginx", []string{filepath.Join(src, "conf.d")}, nil)
+	meta, err := AddTo(bundleDir, metaPath, "nginx", []string{filepath.Join(src, "conf.d")})
 	if err != nil {
 		t.Fatal(err)
 	}
