@@ -8,6 +8,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -288,6 +290,37 @@ func TestPruneUploadsKeepsReferencedAndPending(t *testing.T) {
 	}
 	if _, err := os.Stat(referenced); err != nil {
 		t.Fatalf("workdir must be kept by ForgetUpload: %v", err)
+	}
+}
+
+// TestHostModeValidateDirUsesHostNginx guards that a host-mode manager does
+// not fall back to the docker-run validator: a host deployment must be checked
+// with the host nginx binary, not by pulling a container image.
+func TestHostModeValidateDirUsesHostNginx(t *testing.T) {
+	m := New(Options{
+		DataDir:    t.TempDir(),
+		RootDir:    t.TempDir(),
+		UploadsDir: t.TempDir(),
+		Image:      "nginx:stable-alpine",
+		Nginx:      config.Nginx{Mode: "host"},
+	})
+	if m.validateDir == nil {
+		t.Fatal("validateDir must be set")
+	}
+	name := runtime.FuncForPC(reflect.ValueOf(m.validateDir).Pointer()).Name()
+	if !strings.Contains(name, "hostValidate") {
+		t.Fatalf("host mode validateDir = %s, want hostValidate (docker run must not be used)", name)
+	}
+	managed := New(Options{
+		DataDir:    t.TempDir(),
+		RootDir:    t.TempDir(),
+		UploadsDir: t.TempDir(),
+		Image:      "nginx:stable-alpine",
+		Nginx:      config.Nginx{Mode: "managed"},
+	})
+	mname := runtime.FuncForPC(reflect.ValueOf(managed.validateDir).Pointer()).Name()
+	if !strings.Contains(mname, "dockerValidate") {
+		t.Fatalf("managed mode validateDir = %s, want dockerValidate", mname)
 	}
 }
 

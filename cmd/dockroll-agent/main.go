@@ -176,6 +176,22 @@ func runServe(args []string) {
 	}
 
 	dataDir := filepath.Dir(cfg.DBPath)
+	managed := strings.EqualFold(strings.TrimSpace(cfg.Nginx.Mode), "managed")
+	// Resolve the nginx mode before building the config manager: in "auto"
+	// mode nginx.New decides host vs container, and the config manager must
+	// use the resolved mode for its own host/managed behaviour (validation,
+	// switch, Init). Building it with the raw "auto" string made a host nginx
+	// get the managed container switch path.
+	if !managed {
+		probe, nerr := nginx.New(ctx, cfg.Nginx, dk)
+		if nerr != nil {
+			fatalf("detect nginx: %v", nerr)
+		}
+		if !strings.EqualFold(probe.Mode(), "host") {
+			fatalf("detect nginx: resolved mode %q is not supported", probe.Mode())
+		}
+		cfg.Nginx.Mode = probe.Mode()
+	}
 	ncMgr := nginxconf.New(nginxconf.Options{
 		DataDir:     dataDir,
 		RootDir:     cfg.Nginx.RootDir,
@@ -191,7 +207,6 @@ func runServe(args []string) {
 	if err := ncMgr.Init(ctx); err != nil {
 		fatalf("init nginx config manager: %v", err)
 	}
-	managed := strings.EqualFold(strings.TrimSpace(cfg.Nginx.Mode), "managed")
 	if managed {
 		mnc, merr := nginx.EnsureManaged(ctx, cfg.Nginx, dataDir, ncMgr.ActiveDir(), cfg.DockerHost, logger)
 		if merr != nil {

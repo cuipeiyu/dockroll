@@ -140,7 +140,11 @@ func New(opt Options) *Manager {
 	}
 	m.validateDir = opt.ValidateDir
 	if m.validateDir == nil {
-		m.validateDir = m.dockerValidate
+		if m.hostMode {
+			m.validateDir = m.hostValidate
+		} else {
+			m.validateDir = m.dockerValidate
+		}
 	}
 	m.switchDir = opt.SwitchDir
 	if m.switchDir == nil {
@@ -889,6 +893,9 @@ func replaceDir(src, dst string) error {
 }
 
 // dockerValidate runs `docker run --rm ... nginx -t` against a candidate tree.
+// Used in managed mode only; host mode validates with the host nginx binary
+// (see hostValidate) so a host deployment does not depend on pulling a
+// container image just to syntax-check its config.
 func (m *Manager) dockerValidate(ctx context.Context, dir string) error {
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -898,6 +905,21 @@ func (m *Manager) dockerValidate(ctx context.Context, dir string) error {
 		m.image, "-t"}
 	cmd := exec.CommandContext(cctx, "docker", args...)
 	cmd.Env = docker.EnvWithHost(m.dockerHost)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("nginx -t: %v: %s", err, truncate(strings.TrimSpace(string(out)), 800))
+	}
+	return nil
+}
+
+// hostValidate syntax-checks a candidate tree with the host nginx binary,
+// pointing it at the candidate nginx.conf and prefix so it does not touch the
+// live /etc/nginx config. The host binary must exist in host mode; the
+// daemon refuses to start in host mode without it.
+func (m *Manager) hostValidate(ctx context.Context, dir string) error {
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, "nginx", "-t", "-p", dir+"/", "-c", dir+"/nginx.conf")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("nginx -t: %v: %s", err, truncate(strings.TrimSpace(string(out)), 800))
