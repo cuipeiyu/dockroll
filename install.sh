@@ -580,7 +580,7 @@ EOF
 	cat <<EOF
    from CI:
      dockroll deploy add ./docker-compose.yml
-     dockroll deploy push --host dockroll@this-host
+     dockroll deploy push --host dockroll@<host>   # domain or IP reachable from CI
 EOF
 else
 	cat <<EOF
@@ -591,6 +591,6 @@ else
      command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@host
    then from CI:
      dockroll deploy add ./docker-compose.yml
-     dockroll deploy push --host dockroll@this-host
+     dockroll deploy push --host dockroll@<host>   # domain or IP reachable from CI
 EOF
 fi

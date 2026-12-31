@@ -205,10 +205,11 @@ if [ -S "$SOCK" ] && command -v stat >/dev/null 2>&1; then
 fi
 
 # --- 5. summary ---------------------------------------------------------------
-host="$(hostname -f 2>/dev/null || hostname 2>/dev/null || printf 'this-host')"
+# Do not substitute `hostname -f`: it is often an internal/pod name that CI
+# cannot resolve. Show a placeholder and state the actual requirement.
 echo
 printf '%s\n' "===== dockroll SSH access ready ====="
-printf '  SSH target:      dockroll@%s\n' "$host"
+printf '%s\n' "  SSH target:      dockroll@<host>   (replace <host> with a domain or IP reachable from CI)"
 printf '  authorized_keys: %s\n' "$AUTH_KEYS"
 printf '  forced command:  %s relay\n' "$AGENT_BIN"
 if [ -z "$PUBKEY_FILE" ]; then
@@ -222,6 +223,6 @@ fi
 if [ -z "$PUBKEY_FILE" ]; then
 	printf '%s\n' "  Next: copy the private key into CI secrets, then delete this host's copy:"
 	printf '    DOCKROLL_SSH_KEY=<contents of %s>\n' "$KEY_PATH"
-	printf '    DOCKROLL_SSH_HOST=dockroll@%s\n' "$host"
+	printf '    DOCKROLL_SSH_HOST=dockroll@<host>   (domain or IP reachable from CI)\n'
 	printf '    rm -f %s %s.pub\n' "$KEY_PATH" "$KEY_PATH"
 fi
