@@ -21,6 +21,8 @@ IS_UPGRADE=0
 WAS_ENABLED=""
 WAS_ACTIVE=""
 STOPPED_FOR_UPGRADE=0
+SETUP_SSH_DONE=0
+SSH_KEY_PATH="/root/.dockroll/ci_deploy_ed25519"
 
 CONFIG_DIR="/etc/dockroll"
 CONFIG_FILE="${CONFIG_DIR}/config.yaml"
@@ -62,7 +64,7 @@ Options:
   --version <tag>   Install a specific version (defaults to latest; usually unnecessary)
   --local <path>    Use a local binary instead of downloading (for debugging)
   --uninstall       Uninstall (keeps /etc/dockroll and /var/lib/dockroll)
-  --force           Skip interactive confirmations (stopping a service for upgrade; installing docker compose)
+  --force           Skip interactive confirmations (stopping a service for upgrade; installing docker compose; SSH setup defaults to Yes)
   -h, --help        Show this help
 
 Environment:
@@ -499,6 +501,52 @@ else
 	printf '%s\n' "Installed. Files and the systemd unit are in place; the service was NOT started and NOT enabled at boot."
 fi
 
+# --- default SSH credentials (Y/n, default Yes) -------------------------------
+# setup-ssh.sh creates the dockroll home/.ssh, a dedicated deploy keypair and
+# the forced-command authorized_keys line. Re-running on upgrade is skipped when
+# credentials already exist.
+setup_ssh_ref="main"
+[ "$VERSION" = "latest" ] || setup_ssh_ref="$VERSION"
+SETUP_SSH_URL="https://raw.githubusercontent.com/${REPO}/${setup_ssh_ref}/setup-ssh.sh"
+
+existing_ssh_home="/home/dockroll"
+if command -v getent >/dev/null 2>&1; then
+	got_home="$(getent passwd dockroll 2>/dev/null | cut -d: -f6 || true)"
+	[ -n "$got_home" ] && existing_ssh_home="$got_home"
+fi
+
+if [ "$IS_UPGRADE" -eq 1 ] && [ -f "${existing_ssh_home}/.ssh/authorized_keys" ]; then
+	SETUP_SSH_DONE=1
+else
+	want_ssh=1
+	if [ "$FORCE" -ne 1 ] && [ -r /dev/tty ]; then
+		printf 'Create default SSH access credentials for dockroll? [Y/n] ' >&2
+		IFS= read -r ans < /dev/tty || ans=""
+		case "$ans" in
+		n | N | no | NO | No) want_ssh=0 ;;
+		esac
+	fi
+	if [ "$want_ssh" -eq 1 ]; then
+		setup_script=""
+		case "$0" in
+		*/*)
+			candidate="$(cd "$(dirname "$0")" && pwd)/setup-ssh.sh"
+			[ -f "$candidate" ] && setup_script="$candidate"
+			;;
+		esac
+		if [ -z "$setup_script" ]; then
+			if fetch "$SETUP_SSH_URL" "$TMP/setup-ssh.sh" >/dev/null 2>&1; then
+				setup_script="$TMP/setup-ssh.sh"
+			else
+				printf '%s\n' "Note: could not fetch setup-ssh.sh; skipping automatic SSH setup." >&2
+			fi
+		fi
+		if [ -n "$setup_script" ] && sh "$setup_script"; then
+			SETUP_SSH_DONE=1
+		fi
+	fi
+fi
+
 cat <<EOF
 
 ===== Next steps =====
@@ -518,11 +566,31 @@ cat <<EOF
    dockroll status api
    dockroll logs api                 # current slot's deploy.log; --full for the full operation log
    dockroll help                     # all subcommands
+EOF
+
+if [ "$SETUP_SSH_DONE" -eq 1 ]; then
+	cat <<EOF
+5) Remote CI over SSH (configured; forced command, no shell):
+EOF
+	if [ -f "$SSH_KEY_PATH" ]; then
+		cat <<EOF
+   copy ${SSH_KEY_PATH} to CI secrets, then delete it from this host
+EOF
+	fi
+	cat <<EOF
+   from CI:
+     dockroll deploy add ./docker-compose.yml
+     dockroll deploy push --host dockroll@this-host
+EOF
+else
+	cat <<EOF
 5) Remote CI over SSH (forced command, no shell):
-   create the dockroll user's .ssh dir and add this line to authorized_keys:
-     install -d -m 700 -o dockroll -g dockroll /home/dockroll/.ssh
+   create the credentials now:
+     curl -fsSL ${SETUP_SSH_URL} | sudo sh
+   or manually add to ~dockroll/.ssh/authorized_keys:
      command="/usr/local/bin/dockroll-agent relay",restrict ssh-ed25519 AAAA... ci@host
    then from CI:
      dockroll deploy add ./docker-compose.yml
      dockroll deploy push --host dockroll@this-host
 EOF
+fi
