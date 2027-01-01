@@ -206,12 +206,12 @@ ensure_docker() {
 	#    after an explicit confirmation; a piped run without a tty stops here.
 	if ! command -v docker >/dev/null 2>&1; then
 		printf '%s\n' "Docker Engine is required for dockroll (deployments, nginx validation and the managed nginx container)." >&2
-		if ! confirm "Install Docker Engine and the compose plugin from https://get.docker.com now?"; then
-			printf '%s\n' "Docker is required; re-run with --force or install Docker Engine manually, then re-run." >&2
+		if [ "$OS" != "linux" ]; then
+			printf '%s\n' "Automatic Docker installation is only supported on Linux; install Docker Desktop manually, then re-run." >&2
 			exit 1
 		fi
-		if [ "$OS" != "linux" ]; then
-			printf '%s\n' "Automatic Docker installation is only supported on Linux; install Docker Desktop manually." >&2
+		if ! confirm "Install Docker Engine and the compose plugin from https://get.docker.com now?"; then
+			printf '%s\n' "Docker is required; re-run with --force or install Docker Engine manually, then re-run." >&2
 			exit 1
 		fi
 		printf '%s\n' "Installing Docker Engine from https://get.docker.com ..."

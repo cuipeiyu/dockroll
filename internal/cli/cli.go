@@ -1197,7 +1197,7 @@ func cmdDeployPush(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, "%v", err)
 	}
 	if len(pos) != 0 {
-		return fail(stderr, "usage: dockroll deploy push [flags]")
+		return fail(stderr, "deploy push takes no positional arguments (got %q); usage: dockroll deploy push [flags]", strings.Join(pos, " "))
 	}
 	meta, err := bundle.LoadMeta(bundle.MetaFile())
 	if err != nil {

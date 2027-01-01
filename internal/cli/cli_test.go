@@ -174,6 +174,13 @@ func TestDeployUnknownSubcommand(t *testing.T) {
 	}
 }
 
+func TestDeployPushRejectsPositionalArgsWithDetail(t *testing.T) {
+	code, _, errb := runCLI(t, "", "deploy", "push", "api", "--config", "/nonexistent/config.yaml")
+	if code != 1 || !strings.Contains(errb, `got "api"`) || !strings.Contains(errb, "takes no positional arguments") {
+		t.Fatalf("expected detailed positional-arg error, got code=%d stderr=%q", code, errb)
+	}
+}
+
 func TestJob(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/internal/jobs/j9" {
