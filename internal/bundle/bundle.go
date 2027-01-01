@@ -44,10 +44,11 @@ var (
 	// can pick the matching digest to verify the archive. Legacy random ids
 	// (timestamp + random suffix) stay valid so existing metadata and
 	// directories keep working, as do other supported algorithm prefixes.
-	idRe       = regexp.MustCompile(`^(sha1:[0-9a-f]{40}|sha256:[0-9a-f]{64}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$`)
-	shaRe      = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	hexRe      = regexp.MustCompile(`^[0-9a-f]+$`)
-	validKinds = map[string]bool{"nginx": true, "deploy": true}
+	idRe           = regexp.MustCompile(`^(sha1:[0-9a-f]{40}|sha256:[0-9a-f]{64}|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$`)
+	submissionIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	shaRe          = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	hexRe          = regexp.MustCompile(`^[0-9a-f]+$`)
+	validKinds     = map[string]bool{"nginx": true, "deploy": true}
 )
 
 type File struct {
@@ -57,10 +58,11 @@ type File struct {
 }
 
 type Meta struct {
-	ID        string `json:"id"`
-	Kind      string `json:"kind"`
-	CreatedAt string `json:"created_at"`
-	Files     []File `json:"files"`
+	ID           string `json:"id"`
+	SubmissionID string `json:"submission_id,omitempty"`
+	Kind         string `json:"kind"`
+	CreatedAt    string `json:"created_at"`
+	Files        []File `json:"files"`
 }
 
 // ArchivePath returns the path of the staged archive for a bundle dir.
@@ -102,6 +104,15 @@ func NewID() string {
 	var b [4]byte
 	_, _ = rand.Read(b[:])
 	return time.Now().UTC().Format("20060102-150405") + "-" + hex.EncodeToString(b[:])
+}
+
+// NewSubmissionID creates a stable idempotency key for one staged push.
+func NewSubmissionID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // ContentID derives the bundle id from the deterministic gzip tar archive of
@@ -192,10 +203,18 @@ func ValidID(id string) bool {
 	return idRe.MatchString(id)
 }
 
+// ValidSubmissionID reports whether id is a canonical submission id.
+func ValidSubmissionID(id string) bool {
+	return submissionIDRe.MatchString(id)
+}
+
 // Validate checks the metadata before any upload is accepted.
 func (m Meta) Validate() error {
 	if !ValidID(m.ID) {
 		return fmt.Errorf("invalid bundle id %q", m.ID)
+	}
+	if m.SubmissionID != "" && !submissionIDRe.MatchString(m.SubmissionID) {
+		return fmt.Errorf("invalid submission id %q", m.SubmissionID)
 	}
 	if !validKinds[m.Kind] {
 		return fmt.Errorf("invalid bundle kind %q (want nginx or deploy)", m.Kind)
@@ -318,6 +337,11 @@ func AddTo(dir, metaPath, kind string, paths []string) (Meta, error) {
 		// Local staging id; push replaces it with the archive content id.
 		meta = Meta{ID: "staging-" + NewID(), Kind: kind, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
 	}
+	submissionID := NewSubmissionID()
+	if submissionID == "" {
+		return Meta{}, errors.New("generate submission id: secure random source unavailable")
+	}
+	meta.SubmissionID = submissionID
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return Meta{}, err
 	}

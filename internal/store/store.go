@@ -56,6 +56,35 @@ CREATE TABLE IF NOT EXISTS tasks (
   finished_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+CREATE TABLE IF NOT EXISTS service_releases (
+  id TEXT PRIMARY KEY,
+  submission_id TEXT NOT NULL UNIQUE,
+  bundle_id TEXT NOT NULL,
+  service TEXT NOT NULL,
+  image TEXT NOT NULL,
+  status TEXT NOT NULL,
+  step TEXT NOT NULL DEFAULT '',
+  current_attempt INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  finished_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_service_releases_service ON service_releases(service, created_at);
+CREATE TABLE IF NOT EXISTS service_release_attempts (
+  id TEXT PRIMARY KEY,
+  release_id TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  step TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  job_id TEXT NOT NULL DEFAULT '',
+  task_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  started_at TEXT NOT NULL DEFAULT '',
+  finished_at TEXT NOT NULL DEFAULT '',
+  UNIQUE(release_id, number),
+  FOREIGN KEY(release_id) REFERENCES service_releases(id) ON DELETE CASCADE
+);
 `
 
 func now() string { return time.Now().UTC().Format(time.RFC3339) }
@@ -271,6 +300,205 @@ type Task struct {
 	Result     string `json:"result,omitempty"`
 	CreatedAt  string `json:"created_at"`
 	FinishedAt string `json:"finished_at,omitempty"`
+}
+
+// ServiceRelease is one user-requested deployment of a service.
+type ServiceRelease struct {
+	ID         string `json:"release_id"`
+	Service    string `json:"service"`
+	BundleID   string `json:"bundle_id"`
+	Status     string `json:"status"`
+	Image      string `json:"image"`
+	Step       string `json:"step"`
+	Error      string `json:"error,omitempty"`
+	JobID      string `json:"job_id,omitempty"`
+	TaskID     string `json:"task_id,omitempty"`
+	Attempt    int    `json:"attempt"`
+	CreatedAt  string `json:"created_at"`
+	UpdatedAt  string `json:"updated_at"`
+	FinishedAt string `json:"finished_at,omitempty"`
+}
+
+// CreateServiceReleaseWithTask atomically records a deployment release and
+// queues its internal worker task. Repeated submission IDs return the
+// existing release when they identify the same bundle and service.
+func (s *Store) CreateServiceReleaseWithTask(submissionID, bundleID, service, image, releaseID, attemptID, taskID, payload string) (*ServiceRelease, bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+
+	var existingID, existingBundle, existingService, existingImage string
+	err = tx.QueryRow(`SELECT id, bundle_id, service, image FROM service_releases WHERE submission_id=?`, submissionID).
+		Scan(&existingID, &existingBundle, &existingService, &existingImage)
+	if err == nil {
+		if existingBundle != bundleID || existingService != service || existingImage != image {
+			return nil, false, errors.New("submission id was already used for a different service or bundle")
+		}
+		release, err := getServiceRelease(tx, existingID)
+		return release, false, err
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, false, err
+	}
+
+	created := now()
+	if _, err := tx.Exec(`INSERT INTO service_releases
+		(id, submission_id, bundle_id, service, image, status, step, current_attempt, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		releaseID, submissionID, bundleID, service, image, "queued", "queued", 1, created, created); err != nil {
+		return nil, false, err
+	}
+	if _, err := tx.Exec(`INSERT INTO service_release_attempts
+		(id, release_id, number, status, step, task_id, created_at)
+		VALUES(?,?,?,?,?,?,?)`,
+		attemptID, releaseID, 1, "queued", "queued", taskID, created); err != nil {
+		return nil, false, err
+	}
+	if _, err := tx.Exec(`INSERT INTO tasks(id, kind, status, step, payload, created_at)
+		VALUES(?,?,?,?,?,?)`,
+		taskID, "deploy", "queued", "queued", payload, created); err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	release, err := s.GetServiceRelease(releaseID)
+	return release, true, err
+}
+
+// GetServiceReleaseBySubmission returns the release for an idempotent push.
+func (s *Store) GetServiceReleaseBySubmission(submissionID string) (*ServiceRelease, error) {
+	var id string
+	err := s.db.QueryRow(`SELECT id FROM service_releases WHERE submission_id=?`, submissionID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.GetServiceRelease(id)
+}
+
+// GetServiceRelease returns one release and its current attempt.
+func (s *Store) GetServiceRelease(id string) (*ServiceRelease, error) {
+	release, err := getServiceRelease(s.db, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return release, err
+}
+
+// RetryableReleaseBundleIDs returns bundles for active releases and the latest
+// failed terminal release per service, unless a later terminal release succeeded.
+func (s *Store) RetryableReleaseBundleIDs() ([]string, error) {
+	rows, err := s.db.Query(`SELECT bundle_id FROM service_releases
+		WHERE status IN ('queued','running')
+		UNION
+		SELECT bundle_id FROM (
+		SELECT bundle_id, status,
+			ROW_NUMBER() OVER (PARTITION BY service ORDER BY created_at DESC, rowid DESC) AS position
+		FROM service_releases
+		WHERE status IN ('succeeded','failed','interrupted')
+	) WHERE position=1 AND status IN ('failed','interrupted')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func getServiceRelease(q interface {
+	QueryRow(query string, args ...any) *sql.Row
+}, id string) (*ServiceRelease, error) {
+	var release ServiceRelease
+	err := q.QueryRow(`SELECT r.id, r.service, r.bundle_id, r.status, r.image, a.step, a.error,
+		a.job_id, a.task_id, r.current_attempt, r.created_at, r.updated_at, r.finished_at
+		FROM service_releases r JOIN service_release_attempts a
+		ON a.release_id=r.id AND a.number=r.current_attempt
+		WHERE r.id=?`, id).Scan(
+		&release.ID, &release.Service, &release.BundleID, &release.Status, &release.Image, &release.Step,
+		&release.Error, &release.JobID, &release.TaskID, &release.Attempt, &release.CreatedAt,
+		&release.UpdatedAt, &release.FinishedAt)
+	return &release, err
+}
+
+// UpdateServiceReleaseAttempt updates the current attempt and its release view.
+func (s *Store) UpdateServiceReleaseAttempt(releaseID, attemptID, status, step, errMsg, jobID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	updated := now()
+	terminal := status == "succeeded" || status == "failed" || status == "interrupted" || status == "canceled"
+	finished := ""
+	if terminal {
+		finished = updated
+	}
+	res, err := tx.Exec(`UPDATE service_release_attempts SET status=?, step=?, error=?,
+		job_id=CASE WHEN ?='' THEN job_id ELSE ? END,
+		started_at=CASE WHEN ?='running' AND started_at='' THEN ? ELSE started_at END,
+		finished_at=CASE WHEN ? THEN ? ELSE finished_at END
+		WHERE id=? AND release_id=?`,
+		status, step, errMsg, jobID, jobID, status, updated, terminal, finished, attemptID, releaseID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	_, err = tx.Exec(`UPDATE service_releases SET status=?, step=?, updated_at=?,
+		finished_at=CASE WHEN ? THEN ? ELSE '' END
+		WHERE id=? AND current_attempt=(SELECT number FROM service_release_attempts WHERE id=?)`,
+		status, step, updated, terminal, finished, releaseID, attemptID)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MarkInterruptedServiceReleases marks running attempts left by a daemon
+// restart without automatically replaying operations that may have side effects.
+func (s *Store) MarkInterruptedServiceReleases() error {
+	updated := now()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE service_release_attempts SET status='interrupted',
+		step='interrupted', error='interrupted by daemon restart', finished_at=?
+		WHERE status='running' OR (status='queued' AND task_id IN
+		(SELECT id FROM tasks WHERE status='failed'))`, updated); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE service_releases SET status='interrupted',
+		step='interrupted', updated_at=?, finished_at=?
+		WHERE status='running' OR (status='queued' AND id IN (
+			SELECT a.release_id FROM service_release_attempts a
+			JOIN tasks t ON t.id=a.task_id
+			JOIN service_releases r ON r.id=a.release_id
+			WHERE a.status='interrupted' AND t.status='failed'
+			AND a.number=r.current_attempt
+		))`, updated, updated); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // CreateTask inserts a queued task.

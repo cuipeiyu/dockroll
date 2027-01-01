@@ -797,9 +797,12 @@ func TestDeployAddPushUsesBundle(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","kind":"deploy","status":"pending-upload"}`))
 		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/internal/uploads/"):
+			if got := r.URL.Query().Get("submission_id"); got != lastMeta.SubmissionID || got == "" {
+				t.Errorf("submission id query = %q, want persisted id %q", got, lastMeta.SubmissionID)
+			}
 			_, _ = io.Copy(io.Discard, r.Body)
 			w.WriteHeader(http.StatusAccepted)
-			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","task_id":"task999","kind":"deploy","status":"queued"}`))
+			_, _ = w.Write([]byte(`{"id":"` + lastMeta.ID + `","task_id":"task999","release_id":"release999","service":"api","release_status":"queued","kind":"deploy","status":"queued"}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -826,7 +829,8 @@ func TestDeployAddPushUsesBundle(t *testing.T) {
 	t.Setenv("DOCKROLL_SSH_HOST", "")
 	code, out, errb = runCLI(t, "", "deploy", "push", "--json",
 		"--config", "/nonexistent/config.yaml")
-	if code != 0 || errb != "" || !strings.Contains(out, `"task_id": "task999"`) {
+	if code != 0 || errb != "" || !strings.Contains(out, `"task_id": "task999"`) ||
+		!strings.Contains(out, `"release_id": "release999"`) {
 		t.Fatalf("push: code=%d out=%q err=%q", code, out, errb)
 	}
 	if len(lastMeta.Files) != 2 {

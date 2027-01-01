@@ -69,6 +69,13 @@ var (
 func ValidServiceName(s string) bool { return serviceNameRe.MatchString(s) }
 func ValidImageRef(s string) bool    { return imageRefRe.MatchString(s) }
 
+func deploymentSpecHash(src []byte, image, extraDigest string, addressKind nginx.AddressKind, network string) string {
+	h := sha256.New()
+	_, _ = h.Write(src)
+	_, _ = h.Write([]byte("\n" + image + "\n" + extraDigest + "\n" + string(addressKind) + "\n" + network))
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
 type Deployer struct {
 	cfg     *config.Config
 	st      *store.Store
@@ -979,10 +986,7 @@ func (d *Deployer) runDeploy(jobID, name, image, newWorkdir, prevWorkdir string)
 		jl.header("image digest: %s", strings.Join(img.RepoDigests, ", "))
 	}
 
-	h := sha256.New()
-	_, _ = h.Write(src)
-	_, _ = h.Write([]byte("\n" + effectiveImage + "\n" + extraDigest))
-	specHash := hex.EncodeToString(h.Sum(nil)[:8])
+	specHash := deploymentSpecHash(src, effectiveImage, extraDigest, d.ng.Kind(), d.ng.Network())
 	jl.op("spec hash=%s (bundle=%s)", specHash, orPlaceholder(extraDigest, "none"))
 
 	// Locate the currently active primary container.
@@ -1536,10 +1540,7 @@ func (d *Deployer) runSingletonDeploy(ctx context.Context, jl *jobLog, log *slog
 		jl.header("image digest: %s", strings.Join(img.RepoDigests, ", "))
 	}
 
-	h := sha256.New()
-	_, _ = h.Write(src)
-	_, _ = h.Write([]byte("\n" + image + "\n" + extraDigest))
-	specHash := hex.EncodeToString(h.Sum(nil)[:8])
+	specHash := deploymentSpecHash(src, image, extraDigest, d.ng.Kind(), d.ng.Network())
 	jl.op("spec hash=%s (bundle=%s)", specHash, orPlaceholder(extraDigest, "none"))
 
 	var old *containerRef

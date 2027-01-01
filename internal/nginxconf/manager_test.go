@@ -324,6 +324,45 @@ func TestHostModeValidateDirUsesHostNginx(t *testing.T) {
 	}
 }
 
+func TestPrepareHostValidationTreeUsesCandidateForEtcNginxPaths(t *testing.T) {
+	source := t.TempDir()
+	writeFile(t, filepath.Join(source, "nginx.conf"),
+		"include /etc/nginx/conf.d/*.conf;\ninclude /etc/nginx/upstreams/*.conf;\n")
+	writeFile(t, filepath.Join(source, "conf.d", "site.conf"),
+		"ssl_certificate /etc/nginx/tls/site.crt;\nssl_certificate_key /etc/ssl/private/site.key;\n")
+
+	validationDir, err := prepareHostValidationTree(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(validationDir)
+
+	config, err := os.ReadFile(filepath.Join(validationDir, "nginx.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(config); !strings.Contains(got, validationDir+"/conf.d/*.conf") ||
+		!strings.Contains(got, validationDir+"/upstreams/*.conf") {
+		t.Fatalf("candidate include paths were not redirected: %s", got)
+	}
+
+	site, err := os.ReadFile(filepath.Join(validationDir, "conf.d", "site.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(site); !strings.Contains(got, validationDir+"/tls/site.crt") ||
+		!strings.Contains(got, "/etc/ssl/private/site.key") {
+		t.Fatalf("unexpected candidate path rewrite: %s", got)
+	}
+	original, err := os.ReadFile(filepath.Join(source, "nginx.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(original), "/etc/nginx/conf.d/*.conf") {
+		t.Fatalf("source config was modified: %s", original)
+	}
+}
+
 func newHostTestManager(t *testing.T, reload func(ctx context.Context) error) (*Manager, string, string) {
 	t.Helper()
 	tmp := t.TempDir()

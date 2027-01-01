@@ -31,7 +31,7 @@ dockroll nginx status                     # 当前生效 id 与最近任务（RE
 
 # 4. 部署服务（镜像取 compose 主服务）
 dockroll deploy add ./docker-compose.yml ./.env
-dockroll deploy push                      # 打印 sha1:<40位hex>；部署异步
+dockroll deploy push                      # 打印服务名与稳定 release id；部署异步
 dockroll nginx status                     # 任务列表（RESULT 列即 job id）
 dockroll job <job_id>                     # 部署进度（job id 取自 RESULT 列）
 
@@ -54,7 +54,7 @@ CI 与运维机只通过 SSH relay 调用 CLI，本机 CLI 走控制 socket。`d
 
 ## 工作流程
 
-部署与 nginx 配置共用同一套上传包机制：`dockroll deploy add <文件...>` 暂存 compose 文件及其引用的额外文件（`.env`、bind mount 源等），`dockroll deploy push` 上传校验并排队部署任务后即返回（服务名与镜像取 compose 文件：单服务自动取，多服务用 `x-dockroll.service`）。上传目录会成为服务在宿主机上的项目目录（`/var/lib/dockroll/uploads/<id>`），compose 中的相对路径按此解析；部署成功后会清理更早的上传包。
+部署与 nginx 配置共用同一套上传包机制：`dockroll deploy add <文件...>` 暂存 compose 文件及其引用的额外文件（`.env`、bind mount 源等），`dockroll deploy push` 上传校验、记录服务 release 并立即返回（服务名与镜像取 compose 文件：单服务自动取，多服务用 `x-dockroll.service`）。release 记录与内部队列项在同一个事务中提交。对同一份暂存包重复 push 会复用持久化的 submission ID 并返回同一 release，不会重复排队；再次执行 `deploy add` 会创建新的有意发布，即使内容未变化。进行中的 release 输入不会被清理；每个服务最近一次失败 release 的输入会保留到后续某次 release 成功。上传目录会成为服务在宿主机上的项目目录（`/var/lib/dockroll/uploads/<id>`），compose 中的相对路径按此解析；成功后会清理更早且不再引用的上传包。
 
 部署任务按 `x-dockroll.strategy` 选择策略执行（默认 `singleton`）：
 
@@ -193,7 +193,7 @@ dockroll upgrade                  # 用最新 release 替换两个二进制
 dockroll version
 ```
 
-- `deploy push` / `nginx push` 在上传校验完成后打印 bundle id（`sha1:<40位hex>`，即归档摘要）；该 id 就是 bundle 标识，可传给后续流程使用。两条命令到此结束——部署任务与 nginx apply 均异步执行，用 `dockroll nginx status --json`（任务列表，deploy 与 nginx-apply 共享）查看，部署详情用 `dockroll job <job_id>`（job id 取任务表的 RESULT 列）
+- `deploy push` 打印服务名与稳定 release id；`nginx push` 打印 bundle id（`sha1:<40位hex>`，即归档摘要）。两条命令都会在后台工作完成前返回。可通过 `GET /internal/releases/<release_id>` 查看 release；旧 task/job 检查仍可使用 `dockroll nginx status --json` 与 `dockroll job <job_id>`
 - `--json`（`deploy push` / `nginx push` / `services` / `status` / `job` / `nginx status`）输出原始 API 响应
 - `logs` 读宿主机本地磁盘上的 slot 目录，需在宿主机执行（带 `--host` 或设了 `DOCKROLL_SSH_HOST` 都会被拒绝）
 - `upgrade`（需要 root）校验 `SHA256SUMS` 后原子替换两个二进制，不留上一版副本。有任务进行中：写入空的 `dockroll.prev` 标记，守护进程拒绝新部署/上传（`503`）、等队列任务与活跃部署（含观察期）全部结束后退出，systemd 用新二进制拉起并删除标记。空闲：终端询问是否 `systemctl restart dockroll`；每次启动都会清理残留标记

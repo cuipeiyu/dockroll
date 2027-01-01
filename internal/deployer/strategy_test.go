@@ -4,7 +4,24 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/cuipeiyu/dockroll/internal/nginx"
 )
+
+func TestDeploymentSpecHashIncludesAddressPlan(t *testing.T) {
+	src := []byte("services:\n  web:\n    image: example/app:v1\n")
+	host := deploymentSpecHash(src, "example/app:v1", "bundle", nginx.AddressHostPort, "")
+	managed := deploymentSpecHash(src, "example/app:v1", "bundle", nginx.AddressNetwork, "dockroll")
+	if host == managed {
+		t.Fatal("address plan change was ignored by deployment spec hash")
+	}
+	if again := deploymentSpecHash(src, "example/app:v1", "bundle", nginx.AddressNetwork, "dockroll"); again != managed {
+		t.Fatalf("address plan hash is not stable: %q vs %q", again, managed)
+	}
+	if otherNetwork := deploymentSpecHash(src, "example/app:v1", "bundle", nginx.AddressNetwork, "other"); otherNetwork == managed {
+		t.Fatal("managed network change was ignored by deployment spec hash")
+	}
+}
 
 func TestWorkdirDigestTracksExtraFiles(t *testing.T) {
 	dir := t.TempDir()

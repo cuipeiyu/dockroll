@@ -31,7 +31,7 @@ dockroll nginx status                     # active config id + recent tasks (RES
 
 # 4. deploy a service (the image comes from the compose primary service)
 dockroll deploy add ./docker-compose.yml ./.env
-dockroll deploy push                      # prints sha1:<40 hex>; deploy is async
+dockroll deploy push                      # prints service + stable release id; deploy is async
 dockroll nginx status                     # task list (RESULT column is the job id)
 dockroll job <job_id>                     # deployment progress (job id from the RESULT column)
 
@@ -55,7 +55,7 @@ CI and ops machines only talk to the CLI over SSH relay; the on-host CLI uses th
 
 ## How a deployment works
 
-Deploys use the same upload bundle as nginx configs: `dockroll deploy add <files>` stages the compose file plus any extra files it references (`.env`, bind-mount sources), and `dockroll deploy push` uploads and verifies it, queues a deploy task and returns (the service name and image come from the compose file: single service, or `x-dockroll.service` when several). The uploaded directory becomes the service's project directory on the daemon (`/var/lib/dockroll/uploads/<id>`), so relative paths in the compose resolve there; earlier bundles are pruned after a successful deploy.
+Deploys use the same upload bundle as nginx configs: `dockroll deploy add <files>` stages the compose file plus any extra files it references (`.env`, bind-mount sources), and `dockroll deploy push` uploads and verifies it, records a service release and returns (the service name and image come from the compose file: single service, or `x-dockroll.service` when several). The release record and internal queue entry are committed atomically. Repeating a push from the same staged bundle uses its persisted submission ID and returns the same release rather than scheduling a duplicate; running `deploy add` again creates a new intentional release, even when its content is unchanged. Active release inputs are protected from pruning, and the latest failed release input is retained until a later successful release. The uploaded directory becomes the service's project directory on the daemon (`/var/lib/dockroll/uploads/<id>`), so relative paths in the compose resolve there; older unreferenced bundles are pruned after success.
 
 A deployment task runs the strategy selected by `x-dockroll.strategy` (default `singleton`):
 
@@ -193,7 +193,7 @@ dockroll upgrade                  # replace both binaries with the latest releas
 dockroll version
 ```
 
-- `deploy push` / `nginx push` print the bundle id (`sha1:<40 hex>`, the archive digest) once the upload is verified; that id is the bundle identifier to pass on / use in later steps. Both commands end there — the deploy task and the nginx apply run asynchronously; use `dockroll nginx status --json` (task list, shared by deploys and nginx applies) or `dockroll job <job_id>` (job id from the RESULT column) to observe them
+- `deploy push` prints the service and stable release id; `nginx push` prints the bundle id (`sha1:<40 hex>`, the archive digest). Both commands return before background work finishes. Release details are available from `GET /internal/releases/<release_id>`; legacy task/job inspection remains available through `dockroll nginx status --json` and `dockroll job <job_id>`
 - `--json` (`deploy push` / `nginx push` / `services` / `status` / `job` / `nginx status`) prints the raw API response
 - `logs` reads the slot directory on the daemon host's local disk; run it on the daemon host (`--host` is rejected)
 - `upgrade` (needs root) verifies `SHA256SUMS` and atomically swaps both binaries (no previous copy kept). With work in progress it writes an empty `dockroll.prev` marker: the daemon rejects new deployments/uploads (`503`), lets queued tasks and active deployments (including canary windows) finish, then exits; systemd restarts it on the new binary, which deletes the marker. Idle: asks on the terminal before `systemctl restart dockroll`; a leftover marker is removed on every start

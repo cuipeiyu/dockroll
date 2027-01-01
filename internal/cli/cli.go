@@ -956,10 +956,14 @@ func waitServiceVersion(ctx context.Context, client *apiClient, want string, tim
 // --- upload bundles ----------------------------------------------------------
 
 type taskAccept struct {
-	ID     string `json:"id"`
-	TaskID string `json:"task_id"`
-	Kind   string `json:"kind"`
-	Status string `json:"status"`
+	ID            string `json:"id"`
+	TaskID        string `json:"task_id"`
+	Kind          string `json:"kind"`
+	Status        string `json:"status"`
+	ReleaseID     string `json:"release_id"`
+	ReleaseStatus string `json:"release_status"`
+	Service       string `json:"service"`
+	Image         string `json:"image"`
 }
 
 type taskInfo struct {
@@ -998,6 +1002,9 @@ func postMeta(client *apiClient, meta bundle.Meta) (int, []byte, error) {
 func uploadStagedArchive(client *apiClient, meta bundle.Meta) ([]byte, error) {
 	archive := bundle.ArchivePath(bundle.Dir())
 	path := "/internal/uploads/" + url.PathEscape(meta.ID)
+	if meta.Kind == "deploy" && meta.SubmissionID != "" {
+		path += "?submission_id=" + url.QueryEscape(meta.SubmissionID)
+	}
 	var status int
 	var body []byte
 	var lerr error
@@ -1023,13 +1030,21 @@ func uploadStagedArchive(client *apiClient, meta bundle.Meta) ([]byte, error) {
 }
 
 // pushDeployBundle uploads a deploy bundle and verifies it. The image comes
-// from the compose file; the push ends once the daemon accepts the upload and
-// queues the deployment task (deployment itself is asynchronous, observe it
-// with `dockroll job`).
+// from the compose file; the push ends once the daemon records the service
+// release and queues its deployment.
 func pushDeployBundle(client *apiClient, meta bundle.Meta, stdout, stderr io.Writer, asJSON bool) int {
 	dir := bundle.Dir()
 	if _, serr := os.Stat(filepath.Join(dir, filepath.FromSlash(meta.Files[0].Path))); serr != nil {
 		return fail(stderr, "bundle %s is missing staged files: %v (run add again)", meta.ID, serr)
+	}
+	if meta.SubmissionID == "" {
+		meta.SubmissionID = bundle.NewSubmissionID()
+		if meta.SubmissionID == "" {
+			return fail(stderr, "generate submission id: secure random source unavailable")
+		}
+	}
+	if err := bundle.SaveMeta(bundle.MetaFile(), meta); err != nil {
+		return fail(stderr, "save bundle metadata: %v", err)
 	}
 	status, body, err := postMeta(client, meta)
 	if err != nil {
@@ -1054,7 +1069,7 @@ func pushDeployBundle(client *apiClient, meta bundle.Meta, stdout, stderr io.Wri
 			}
 			return 0
 		}
-		fmt.Fprintf(stdout, "%s\n", acc.ID)
+		printDeployAccepted(stdout, acc)
 		return 0
 	}
 	raw, err := uploadStagedArchive(client, meta)
@@ -1072,8 +1087,21 @@ func pushDeployBundle(client *apiClient, meta bundle.Meta, stdout, stderr io.Wri
 		}
 		return 0
 	}
-	fmt.Fprintf(stdout, "%s\n", acc.ID)
+	printDeployAccepted(stdout, acc)
 	return 0
+}
+
+func printDeployAccepted(stdout io.Writer, accepted taskAccept) {
+	if accepted.ReleaseID == "" {
+		fmt.Fprintf(stdout, "%s\n", accepted.ID)
+		return
+	}
+	status := accepted.ReleaseStatus
+	if status == "" {
+		status = accepted.Status
+	}
+	fmt.Fprintf(stdout, "service %s release %s image %s (%s)\n",
+		accepted.Service, accepted.ReleaseID, accepted.Image, status)
 }
 
 // pushNginxBundle uploads the staged nginx bundle. The push flow ends once the
@@ -1214,6 +1242,12 @@ func cmdDeployPush(args []string, stdout, stderr io.Writer) int {
 	// Basic pre-push check: a deploy bundle must contain a compose file.
 	if err := validateDeployBundle(meta); err != nil {
 		return fail(stderr, "%v", err)
+	}
+	if meta.SubmissionID == "" {
+		meta.SubmissionID = bundle.NewSubmissionID()
+		if meta.SubmissionID == "" {
+			return fail(stderr, "generate submission id: secure random source unavailable")
+		}
 	}
 	if err := bundle.SaveMeta(bundle.MetaFile(), meta); err != nil {
 		return fail(stderr, "%v", err)

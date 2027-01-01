@@ -252,8 +252,12 @@ func runServe(args []string) {
 	// container is the ultimate authority for what is still mounted).
 	keepUploads := func() map[string]bool {
 		keep := map[string]bool{}
+		stateUnavailable := false
 		svcs, lerr := st.ListServices()
-		if lerr == nil {
+		if lerr != nil {
+			logger.Warn("list services before pruning uploads", "err", lerr)
+			stateUnavailable = true
+		} else {
 			for i := range svcs {
 				if svcs[i].Workdir != "" {
 					keep[svcs[i].Workdir] = true
@@ -264,6 +268,26 @@ func runServe(args []string) {
 			for i := range cs {
 				if dir := cs[i].Labels[deployer.LabelProjectDir]; dir != "" {
 					keep[dir] = true
+				}
+			}
+		} else {
+			logger.Warn("list containers before pruning uploads", "err", cerr)
+			stateUnavailable = true
+		}
+		if ids, rerr := st.RetryableReleaseBundleIDs(); rerr == nil {
+			for _, id := range ids {
+				keep[ncMgr.UploadDir(id)] = true
+			}
+		} else {
+			logger.Warn("list failed release inputs before pruning uploads", "err", rerr)
+			stateUnavailable = true
+		}
+		if stateUnavailable {
+			if entries, err := os.ReadDir(ncMgr.UploadsDir()); err == nil {
+				for _, entry := range entries {
+					if entry.IsDir() && entry.Name() != ".meta" {
+						keep[filepath.Join(ncMgr.UploadsDir(), entry.Name())] = true
+					}
 				}
 			}
 		}
@@ -305,6 +329,9 @@ func runServe(args []string) {
 	if err := st.FailRunningTasks(); err != nil {
 		logger.Warn("mark interrupted tasks", "err", err)
 	}
+	if err := st.MarkInterruptedServiceReleases(); err != nil {
+		logger.Warn("mark interrupted releases", "err", err)
+	}
 	// Uploads referenced by still-queued tasks survive a restart; anything
 	// else with leftover metadata (interrupted apply, failed deploy) is stale.
 	queuedUploadIDs := func() map[string]bool {
@@ -338,58 +365,102 @@ func runServe(args []string) {
 		},
 		"deploy": func(tctx context.Context, task *store.Task) (string, error) {
 			var p struct {
-				ID string `json:"id"`
+				ID                 string `json:"id"`
+				ReleaseID          string `json:"release_id"`
+				AttemptID          string `json:"attempt_id"`
+				SubmissionID       string `json:"submission_id"`
+				UploadSubmissionID string `json:"upload_submission_id"`
 			}
 			if err := json.Unmarshal([]byte(task.Payload), &p); err != nil {
 				return "parse payload", err
 			}
-			// Whether the deploy succeeds, fails or is rejected, the bundle is
-			// no longer a pending upload: on success its directory becomes the
-			// service workdir, on failure the previous workdir is restored and
-			// an unreferenced bundle is pruned.
-			defer func() {
-				ncMgr.ForgetUpload(p.ID)
-				ncMgr.PruneUploads(keepUploads())
-			}()
-			workdir := ncMgr.UploadDir(p.ID)
-			var src []byte
-			var rerr error
-			for _, name := range []string{"docker-compose.yml", "compose.yml"} {
-				src, rerr = os.ReadFile(filepath.Join(workdir, name))
-				if rerr == nil {
-					break
+			if p.ReleaseID != "" {
+				if err := st.UpdateServiceReleaseAttempt(p.ReleaseID, p.AttemptID, "running", "starting", "", ""); err != nil {
+					return "start release", err
 				}
 			}
-			if rerr != nil {
-				return "load compose", fmt.Errorf("compose file not found in deploy bundle %s: %w", p.ID, rerr)
+			run := func() (string, bool, error) {
+				workdir := ncMgr.UploadDir(p.ID)
+				var src []byte
+				var rerr error
+				for _, name := range []string{"docker-compose.yml", "compose.yml"} {
+					src, rerr = os.ReadFile(filepath.Join(workdir, name))
+					if rerr == nil {
+						break
+					}
+				}
+				if rerr != nil {
+					return "load compose", false, fmt.Errorf("compose file not found in deploy bundle %s: %w", p.ID, rerr)
+				}
+				// The primary service name and image always come from the compose
+				// file; the deploy payload carries no overrides.
+				parsed, perr := compose.Parse(src)
+				if perr != nil {
+					return "parse compose", false, perr
+				}
+				jobID, busy, derr := dep.Deploy(parsed.Primary, "", string(src), workdir)
+				if derr != nil {
+					return "enqueue deploy", false, derr
+				}
+				if busy {
+					return "enqueue deploy", false, fmt.Errorf("a deployment is already in progress for service %s", parsed.Primary)
+				}
+				_ = st.SetTaskResult(task.ID, jobID)
+				if p.ReleaseID != "" {
+					if err := st.UpdateServiceReleaseAttempt(p.ReleaseID, p.AttemptID, "running", "deploying", "", jobID); err != nil {
+						return "record deployment", false, err
+					}
+				}
+				status, step, errMsg, detached, werr := dep.WaitDeploymentDetached(tctx, jobID)
+				if werr != nil {
+					return "wait deploy", false, werr
+				}
+				if detached {
+					// The canary window keeps running in the background; the serial
+					// task queue is released for the next task.
+					if p.ReleaseID != "" {
+						if err := st.UpdateServiceReleaseAttempt(p.ReleaseID, p.AttemptID, "running", step, "", jobID); err != nil {
+							return "record canary", false, err
+						}
+						go func() {
+							status, step, errMsg, err := dep.WaitDeployment(ctx, jobID)
+							if err != nil {
+								status, step, errMsg = "interrupted", "interrupted", err.Error()
+							}
+							if err := st.UpdateServiceReleaseAttempt(p.ReleaseID, p.AttemptID, status, step, errMsg, jobID); err != nil {
+								logger.Error("update canary release", "release", p.ReleaseID, "job", jobID, "err", err)
+							}
+						}()
+					}
+					return fmt.Sprintf("canary running (job %s)", jobID), true, nil
+				}
+				if status != "succeeded" {
+					return step, false, fmt.Errorf("deployment %s %s: %s", jobID, status, errMsg)
+				}
+				return step, false, nil
 			}
-			// The primary service name and image always come from the compose
-			// file; the deploy payload carries no overrides.
-			parsed, perr := compose.Parse(src)
-			if perr != nil {
-				return "parse compose", perr
+			step, detached, err := run()
+			if p.ReleaseID != "" && !detached {
+				status := "succeeded"
+				errMsg := ""
+				if err != nil {
+					status = "failed"
+					errMsg = err.Error()
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					status = "interrupted"
+				}
+				if updateErr := st.UpdateServiceReleaseAttempt(p.ReleaseID, p.AttemptID, status, step, errMsg, ""); updateErr != nil {
+					err = errors.Join(err, fmt.Errorf("record release result: %w", updateErr))
+				}
 			}
-			jobID, busy, derr := dep.Deploy(parsed.Primary, "", string(src), workdir)
-			if derr != nil {
-				return "enqueue deploy", derr
+			if p.UploadSubmissionID != "" {
+				ncMgr.ForgetSubmissionUpload(p.ID, p.UploadSubmissionID)
+			} else {
+				ncMgr.ForgetUpload(p.ID)
 			}
-			if busy {
-				return "enqueue deploy", fmt.Errorf("a deployment is already in progress for service %s", parsed.Primary)
-			}
-			_ = st.SetTaskResult(task.ID, jobID)
-			status, step, errMsg, detached, werr := dep.WaitDeploymentDetached(tctx, jobID)
-			if werr != nil {
-				return "wait deploy", werr
-			}
-			if detached {
-				// The canary window keeps running in the background; the serial
-				// task queue is released for the next task.
-				return fmt.Sprintf("canary running (job %s)", jobID), nil
-			}
-			if status != "succeeded" {
-				return step, fmt.Errorf("deployment %s %s: %s", jobID, status, errMsg)
-			}
-			return step, nil
+			ncMgr.PruneUploads(keepUploads())
+			return step, err
 		},
 	}, logger)
 	scanWake := make(chan struct{}, 1)

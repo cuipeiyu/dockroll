@@ -17,12 +17,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
 	"time"
 
 	"github.com/cuipeiyu/dockroll/internal/bundle"
+	"github.com/cuipeiyu/dockroll/internal/compose"
 	"github.com/cuipeiyu/dockroll/internal/deployer"
 	"github.com/cuipeiyu/dockroll/internal/nginxconf"
 	"github.com/cuipeiyu/dockroll/internal/store"
@@ -35,18 +41,23 @@ type Server struct {
 	notify  func()
 	log     *slog.Logger
 	version string
-	// lastTaskID is only used to return the queued task id in the same
-	// request that created it (single request handler, no concurrent use).
-	lastTaskID string
+	locksMu sync.Mutex
+	locks   map[string]*requestLock
+}
+
+type requestLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 func New(st *store.Store, dep *deployer.Deployer, nc *nginxconf.Manager, notify func(), log *slog.Logger, version string) http.Handler {
 	if notify == nil {
 		notify = func() {}
 	}
-	s := &Server{st: st, dep: dep, nc: nc, notify: notify, log: log, version: version}
+	s := &Server{st: st, dep: dep, nc: nc, notify: notify, log: log, version: version, locks: make(map[string]*requestLock)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /internal/jobs/{id}", s.handleJob)
+	mux.HandleFunc("GET /internal/releases/{id}", s.handleRelease)
 	mux.HandleFunc("GET /internal/services", s.handleServices)
 	mux.HandleFunc("GET /internal/active", s.handleActive)
 	mux.HandleFunc("POST /internal/uploads", s.handleUploadInit)
@@ -131,23 +142,50 @@ func (s *Server) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	unlock := s.lockUpload(meta)
+	defer unlock()
+	if meta.Kind == "deploy" && meta.SubmissionID != "" {
+		release, err := s.st.GetServiceReleaseBySubmission(meta.SubmissionID)
+		if err == nil {
+			if release.BundleID != meta.ID {
+				writeErr(w, http.StatusConflict, "submission id was already used for a different bundle")
+				return
+			}
+			s.writeReleaseAccepted(w, http.StatusAccepted, meta.ID, release, true)
+			return
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
 	// The bundle id is the archive content hash: if the daemon already holds
 	// the exact same archive, skip the upload and reset the bundle state so
 	// the next step (deploy queue / nginx apply) runs again.
 	if s.nc.BundlePresent(meta.ID) {
-		if err := s.nc.ReuseExisting(meta); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
 		if meta.Kind == "deploy" {
-			if err := s.queueDeployTask(meta); err != nil {
+			if err := s.nc.ValidateMetaRules(meta); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			parsed, err := s.parseDeployBundle(meta.ID)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			release, created, err := s.createServiceRelease(meta, parsed)
+			if err != nil {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			writeJSON(w, http.StatusAccepted, map[string]any{
-				"id": meta.ID, "kind": meta.Kind, "status": "already-present", "task_id": s.lastTaskID,
-			})
-			s.notify()
+			if created {
+				s.notify()
+			}
+			s.writeReleaseAccepted(w, http.StatusAccepted, meta.ID, release, true)
+			return
+		}
+		if err := s.nc.ReuseExisting(meta); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		s.notify()
@@ -175,8 +213,15 @@ func (s *Server) handleUploadPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	submissionID := r.URL.Query().Get("submission_id")
+	if !bundle.ValidID(id) || (submissionID != "" && !bundle.ValidSubmissionID(submissionID)) {
+		writeErr(w, http.StatusBadRequest, "invalid bundle or submission id")
+		return
+	}
+	unlock := s.lockUpload(bundle.Meta{ID: id, SubmissionID: submissionID, Kind: "deploy"})
+	defer unlock()
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<30)
-	meta, err := s.nc.VerifyUpload(id, r.Body)
+	meta, err := s.nc.VerifyUploadFor(id, submissionID, r.Body)
 	if err != nil {
 		s.log.Warn("upload rejected", "id", id, "err", err)
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -194,38 +239,123 @@ func (s *Server) handleUploadPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "unsupported bundle kind")
 		return
 	}
-	if err := s.queueDeployTask(meta); err != nil {
-		s.nc.DiscardUpload(id)
+	parsed, err := s.parseDeployBundle(id)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	release, _, err := s.createServiceRelease(meta, parsed)
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.notify()
-	writeJSON(w, http.StatusAccepted, map[string]any{
-		"id":      id,
-		"task_id": s.lastTaskID,
-		"kind":    "deploy",
-		"status":  "queued",
+	s.writeReleaseAccepted(w, http.StatusAccepted, id, release, false)
+}
+
+func (s *Server) createServiceRelease(meta bundle.Meta, parsed *compose.Parsed) (*store.ServiceRelease, bool, error) {
+	submissionID := meta.SubmissionID
+	if submissionID == "" {
+		submissionID = bundle.NewSubmissionID()
+		if submissionID == "" {
+			return nil, false, errors.New("generate submission id: secure random source unavailable")
+		}
+	}
+	releaseID, attemptID, taskID := "rel-"+bundle.NewID(), "attempt-"+bundle.NewID(), bundle.NewID()
+	payload, err := json.Marshal(map[string]any{
+		"id":                   meta.ID,
+		"release_id":           releaseID,
+		"attempt_id":           attemptID,
+		"submission_id":        submissionID,
+		"upload_submission_id": meta.SubmissionID,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return s.st.CreateServiceReleaseWithTask(
+		submissionID, meta.ID, parsed.Primary, parsed.Image, releaseID, attemptID, taskID, string(payload),
+	)
+}
+
+func (s *Server) writeReleaseAccepted(w http.ResponseWriter, status int, bundleID string, release *store.ServiceRelease, alreadyPresent bool) {
+	state := release.Status
+	if alreadyPresent {
+		state = "already-present"
+	}
+	writeJSON(w, status, map[string]any{
+		"id": bundleID, "kind": "deploy", "status": state, "release_id": release.ID,
+		"service": release.Service, "image": release.Image, "release_status": release.Status,
+		"task_id": release.TaskID, "job_id": release.JobID,
 	})
 }
 
-// queueDeployTask creates a deploy task for a deploy bundle and records the
-// task id in s.lastTaskID for the caller's response.
-func (s *Server) queueDeployTask(meta bundle.Meta) error {
-	// The service name and image are not part of the payload: the deploy
-	// derives both from the uploaded compose file (single service, or
-	// x-dockroll.service when the compose defines several).
-	payload, err := json.Marshal(map[string]any{
-		"id": meta.ID,
-	})
+func (s *Server) parseDeployBundle(id string) (*compose.Parsed, error) {
+	workdir := s.nc.UploadDir(id)
+	var src []byte
+	var err error
+	for _, name := range []string{"docker-compose.yml", "compose.yml"} {
+		src, err = os.ReadFile(filepath.Join(workdir, name))
+		if err == nil {
+			break
+		}
+	}
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("compose file not found in deploy bundle %s: %w", id, err)
 	}
-	taskID := bundle.NewID()
-	if err := s.st.CreateTask(taskID, "deploy", string(payload)); err != nil {
-		return err
+	parsed, err := compose.Parse(src)
+	if err != nil {
+		return nil, err
 	}
-	s.lastTaskID = taskID
-	return nil
+	return parsed, nil
+}
+
+func (s *Server) lockUpload(meta bundle.Meta) func() {
+	keys := []string{"bundle:" + meta.ID}
+	if meta.SubmissionID != "" {
+		keys = append(keys, "submission:"+meta.SubmissionID)
+	}
+	sort.Strings(keys)
+	locks := make([]*requestLock, 0, len(keys))
+	s.locksMu.Lock()
+	for _, key := range keys {
+		lock := s.locks[key]
+		if lock == nil {
+			lock = &requestLock{}
+			s.locks[key] = lock
+		}
+		lock.refs++
+		locks = append(locks, lock)
+	}
+	s.locksMu.Unlock()
+	for _, lock := range locks {
+		lock.mu.Lock()
+	}
+	return func() {
+		for i := len(locks) - 1; i >= 0; i-- {
+			locks[i].mu.Unlock()
+		}
+		s.locksMu.Lock()
+		for i, key := range keys {
+			locks[i].refs--
+			if locks[i].refs == 0 {
+				delete(s.locks, key)
+			}
+		}
+		s.locksMu.Unlock()
+	}
+}
+
+func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
+	release, err := s.st.GetServiceRelease(r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "release not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, release)
 }
 
 func (s *Server) handleTask(w http.ResponseWriter, r *http.Request) {
