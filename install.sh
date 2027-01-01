@@ -64,7 +64,7 @@ Options:
   --version <tag>   Install a specific version (defaults to latest; usually unnecessary)
   --local <path>    Use a local binary instead of downloading (for debugging)
   --uninstall       Uninstall (keeps /etc/dockroll and /var/lib/dockroll)
-  --force           Skip interactive confirmations (stopping a service for upgrade; installing docker compose; SSH setup defaults to Yes)
+  --force           Skip interactive confirmations (installing Docker Engine / compose plugin, stopping a service for upgrade, SSH setup defaults to Yes)
   -h, --help        Show this help
 
 Environment:
@@ -174,6 +174,91 @@ fetch() { # fetch <url> <dest>
 	fi
 }
 
+# Ask a yes/no question on the controlling terminal. Returns 0 for yes.
+# With --force the answer defaults to yes; when there is no usable terminal
+# (a piped `curl | sh` run, CI, setsid) the answer is no, so nothing is
+# installed behind the user's back. An empty answer from a real terminal means
+# the default (yes), as in "press Enter to accept".
+confirm() { # confirm <prompt>
+	if [ "$FORCE" -eq 1 ]; then
+		printf '%s [Y/n] y (--force)\n' "$1" >&2
+		return 0
+	fi
+	if [ -r /dev/tty ]; then
+		printf '%s [Y/n] ' "$1" >&2
+		if IFS= read -r ans < /dev/tty; then
+			case "$ans" in
+			"" | y | Y | yes | YES) return 0 ;;
+			*) return 1 ;;
+			esac
+		fi
+	fi
+	return 1
+}
+
+# Docker is a hard prerequisite: every deployment runs docker compose, and the
+# nginx config validation / managed container need the engine and the
+# nginx:stable-alpine image. Prepare all of it here, before dockroll itself is
+# installed, so a fresh host does not fail later on missing engine, compose
+# plugin, image or network.
+ensure_docker() {
+	# 1) Docker Engine. Missing -> install via the official convenience script
+	#    after an explicit confirmation; a piped run without a tty stops here.
+	if ! command -v docker >/dev/null 2>&1; then
+		printf '%s\n' "Docker Engine is required for dockroll (deployments, nginx validation and the managed nginx container)." >&2
+		if ! confirm "Install Docker Engine and the compose plugin from https://get.docker.com now?"; then
+			printf '%s\n' "Docker is required; re-run with --force or install Docker Engine manually, then re-run." >&2
+			exit 1
+		fi
+		if [ "$OS" != "linux" ]; then
+			printf '%s\n' "Automatic Docker installation is only supported on Linux; install Docker Desktop manually." >&2
+			exit 1
+		fi
+		printf '%s\n' "Installing Docker Engine from https://get.docker.com ..."
+		fetch "https://get.docker.com" "$TMP/get-docker.sh"
+		sh "$TMP/get-docker.sh"
+		if ! command -v docker >/dev/null 2>&1; then
+			printf '%s\n' "Docker installation did not provide the docker CLI; install Docker Engine manually, then re-run." >&2
+			exit 1
+		fi
+	fi
+
+	# 2) Engine must actually be running for deploy and managed nginx.
+	if ! docker info >/dev/null 2>&1; then
+		if command -v systemctl >/dev/null 2>&1; then
+			printf '%s\n' "Starting the Docker Engine..."
+			systemctl enable --now docker >/dev/null 2>&1 ||
+				systemctl start docker >/dev/null 2>&1 || true
+		fi
+		if ! docker info >/dev/null 2>&1; then
+			printf '%s\n' "Docker Engine is installed but not reachable. Start it, then re-run:" >&2
+			printf '  systemctl enable --now docker\n' >&2
+			exit 1
+		fi
+	fi
+
+	# 3) Compose plugin (the docker install script ships it, but a pre-installed
+	#    engine may lack it).
+	ensure_compose
+
+	# 4) The dockroll network (managed nginx joins slots to it). Creating it here
+	#    keeps a later managed switch from warning about a foreign network.
+	if ! docker network inspect dockroll >/dev/null 2>&1; then
+		docker network create dockroll >/dev/null 2>&1 ||
+			printf '%s\n' "Note: could not create the dockroll network; managed nginx will create it." >&2
+	fi
+
+	# 5) nginx:stable-alpine: used by nginx -t pre-checks and the managed nginx
+	#    container. Pull it here so the first push/deploy does not stall on a
+	#    slow registry pull.
+	if ! docker image inspect nginx:stable-alpine >/dev/null 2>&1; then
+		printf '%s\n' "Pulling nginx:stable-alpine (needed for nginx config validation and managed nginx)..."
+		if ! docker pull nginx:stable-alpine >/dev/null 2>&1; then
+			printf '%s\n' "Note: could not pull nginx:stable-alpine now; the first nginx config push will retry." >&2
+		fi
+	fi
+}
+
 # Every deployment goes through docker compose, so make sure the plugin exists.
 ensure_compose() {
 	if ! command -v docker >/dev/null 2>&1; then
@@ -185,20 +270,7 @@ ensure_compose() {
 	fi
 
 	printf '%s\n' "dockroll deployments require the docker compose plugin, which was not found."
-	confirmed=0
-	if [ "$FORCE" -eq 1 ]; then
-		confirmed=1
-	elif [ -r /dev/tty ]; then
-		printf 'Install the docker compose plugin now? [y/N] ' >&2
-		IFS= read -r ans < /dev/tty || ans=""
-		case "$ans" in
-		y | Y | yes | YES) confirmed=1 ;;
-		esac
-	else
-		printf '%s\n' "No terminal to confirm. Re-run with --force, or install the plugin manually." >&2
-		exit 1
-	fi
-	if [ "$confirmed" -ne 1 ]; then
+	if ! confirm "Install the docker compose plugin now?"; then
 		printf '%s\n' "docker compose is required; installation aborted." >&2
 		exit 1
 	fi
@@ -262,7 +334,7 @@ TMP="$(mktemp -d)"
 trap 'cleanup' 0
 trap 'exit 130' INT TERM
 
-ensure_compose
+ensure_docker
 
 sha256_of() { # sha256_of <file>
 	if command -v sha256sum >/dev/null 2>&1; then

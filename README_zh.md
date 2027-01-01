@@ -71,9 +71,10 @@ CI 与运维机只通过 SSH relay 调用 CLI，本机 CLI 走控制 socket。`d
 curl -fsSL https://raw.githubusercontent.com/cuipeiyu/dockroll/main/install.sh | sudo sh
 ```
 
+- 先准备 Docker 前置条件：缺 Docker Engine 时询问后从 `https://get.docker.com` 安装（`--force` 跳过确认）、确保引擎在运行、补齐 `docker compose` 插件、创建 `dockroll` 网络、预拉 `nginx:stable-alpine` 镜像（无终端时默认不安装，直接报错退出）
 - 识别系统/架构，下载两个 release 资产并校验 `SHA256SUMS`
 - 安装 `/usr/local/bin/dockroll`、`/usr/local/bin/dockroll-agent`、配置模板（不存在才写）、`/var/lib/dockroll`、`dockroll.service` 与 `dockroll` 系统用户；**不启动、不 enable**
-- 在 root 家目录建 `~/dockroll -> /var/lib/dockroll/slots` 软链；检查 `docker compose` 插件（缺失时询问安装）；宿主有 nginx 且含 `conf.d` 时自动配置 upstream include
+- 在 root 家目录建 `~/dockroll -> /var/lib/dockroll/slots` 软链；宿主有 nginx 且含 `conf.d` 时自动配置 upstream include
 - 重跑即升级：运行中的服务经终端确认后停止，升级完恢复；自启状态不变
 - macOS：可作为 daemon 宿主（需 Docker Desktop 或 docker CLI + compose 插件），也可只装 CLI；daemon 常规由 Linux 的 systemd 托管，但 `dockroll-agent serve` 在 macOS 上也能运行
 

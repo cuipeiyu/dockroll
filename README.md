@@ -72,9 +72,10 @@ A deployment task runs the strategy selected by `x-dockroll.strategy` (default `
 curl -fsSL https://raw.githubusercontent.com/cuipeiyu/dockroll/main/install.sh | sudo sh
 ```
 
+- Prepares the Docker prerequisite first: asks before installing Docker Engine from `https://get.docker.com` when missing (`--force` skips the prompt), makes sure the engine is running, installs the `docker compose` plugin when absent, creates the `dockroll` network and pulls `nginx:stable-alpine` (without a terminal it refuses instead of installing silently)
 - Detects OS/arch, downloads both release assets and verifies `SHA256SUMS`
 - Installs `/usr/local/bin/dockroll`, `/usr/local/bin/dockroll-agent`, the config template (if absent), `/var/lib/dockroll`, the `dockroll.service` unit, and the `dockroll` system user; the service is **not started or enabled**
-- Links `~/dockroll` (root) to `/var/lib/dockroll/slots`; checks the `docker compose` plugin (prompts to install when missing); configures the nginx upstream include when a host nginx with `conf.d` exists
+- Links `~/dockroll` (root) to `/var/lib/dockroll/slots`; configures the nginx upstream include when a host nginx with `conf.d` exists
 - Re-running upgrades: an active service is stopped after terminal confirmation and restored afterwards; enabled state is unchanged
 - macOS: can host the daemon (needs Docker Desktop / docker CLI + compose plugin) or be used as a CLI-only machine; the daemon is normally run under systemd on Linux but `dockroll-agent serve` also runs on macOS
 
