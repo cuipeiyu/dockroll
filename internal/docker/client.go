@@ -164,6 +164,9 @@ func (c *Client) ImagePull(ctx context.Context, ref string) error {
 	if err != nil {
 		return err
 	}
+	if auth := registryAuthHeader(ref); auth != "" {
+		req.Header.Set("X-Registry-Auth", auth)
+	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return err
